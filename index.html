@@ -360,7 +360,7 @@ setInterval(() => {
 let combinedGraphVisible = true;
 
 function loadCombinedGraph(){
-  fetch("/api/history/combined?hours=24&interval=300")
+  fetch("/api/history/combined?hours=24&interval=600")
     .then(r => r.json())
     .then(drawCombinedGraph)
     .catch(() => {});
@@ -489,9 +489,10 @@ setUseBits = function(v){
 };
 
 initGraphToggle();
+initUnitToggle();
 fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
 loadCombinedGraph();
-setInterval(loadCombinedGraph, 300000); // refresh every 5 min
+setInterval(loadCombinedGraph, 600000); // refresh every 10 min
 connect();
 </script>
 </body>
