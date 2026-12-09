@@ -263,13 +263,10 @@ def sample():
         tot_up += up
         tot_down += down
 
-    # online/active first, then by name within each group
-    state_order = {"active": 0, "online": 1, "offline": 2}
-    # sort: online (active+online) first by name, then offline by name
-    # active/online distinction is only for the dot color, not for ordering
+    # online/active first, then by total downloaded traffic descending within each group
     def sort_key(p):
         is_online = p["state"] in ("active", "online")
-        return (0 if is_online else 1, p["name"].lower())
+        return (0 if is_online else 1, -p["down_total"])
     out.sort(key=sort_key)
 
     # keep raw peers (with full keys) for history storage
