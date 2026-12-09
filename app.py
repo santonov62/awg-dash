@@ -21,7 +21,7 @@ BIND = os.environ.get("AWG_DASH_BIND", "127.0.0.1")
 PORT = int(os.environ.get("AWG_DASH_PORT", "8099"))
 SAMPLE = float(os.environ.get("AWG_DASH_SAMPLE", "2"))
 
-HISTORY = 450             # 450 samples * 2s = 15 minutes (live sparkline)
+HISTORY = 150             # 150 samples * 2s = 5 minutes (live sparkline)
 ONLINE_WINDOW = 180       # handshake fresher than this counts as connected
 NAMES_EVERY = 15          # refresh clientsTable every N samples
 FULL_ENDPOINT = os.environ.get("AWG_DASH_FULL_ENDPOINT") == "1"
