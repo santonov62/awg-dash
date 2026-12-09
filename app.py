@@ -239,21 +239,23 @@ def sample():
         age = now - p["hs"] if p["hs"] else None
         if age is None or age > ONLINE_WINDOW:
             st = "offline"
+            avg_up = avg_down = 0.0
             _session.pop(k, None)
         else:
-            st = "active" if up + down > 524288 else "online"
+            # Track instantaneous speed for sparkline history
+            h = _hist.setdefault(k, deque(maxlen=HISTORY))
+            h.append([int(up), int(down)])
+
+            # Track speed history for averaging (10-second window = 5 samples)
+            sh = _speed_hist.setdefault(k, deque(maxlen=SPEED_AVG_WINDOW))
+            sh.append((up, down))
+            avg_up = sum(s[0] for s in sh) / len(sh)
+            avg_down = sum(s[1] for s in sh) / len(sh)
+
+            # Active/online based on AVERAGED speed
+            st = "active" if avg_up + avg_down > 204800 else "online"
             _session.setdefault(k, now)
             online += 1
-
-        # Track instantaneous speed for sparkline history
-        h = _hist.setdefault(k, deque(maxlen=HISTORY))
-        h.append([int(up), int(down)])
-
-        # Track speed history for averaging (10-second window = 5 samples)
-        sh = _speed_hist.setdefault(k, deque(maxlen=SPEED_AVG_WINDOW))
-        sh.append((up, down))
-        avg_up = sum(s[0] for s in sh) / len(sh)
-        avg_down = sum(s[1] for s in sh) / len(sh)
 
         out.append({
             "id": k[-10:],
@@ -267,7 +269,7 @@ def sample():
             "state": st,
             "age": None if age is None else int(age),
             "since": int(_session[k]) if k in _session else None,
-            "hist": list(h),
+            "hist": list(h) if age is not None and age <= ONLINE_WINDOW else [],
         })
         tot_up += avg_up
         tot_down += avg_down
