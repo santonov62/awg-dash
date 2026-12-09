@@ -109,10 +109,26 @@ table{width:100%;border-collapse:collapse}
   <!-- Combined 24h graph -->
   <div class="kicker" style="margin:16px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
     <span>Скачивание за 24 часа</span>
-    <label class="switch" style="margin:0" title="Показать/скрыть график">
-      <input type="checkbox" id="graph-toggle" checked aria-label="Показать/скрыть график">
-      <span>График</span>
-    </label>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label class="switch" style="margin:0" title="Показать/скрыть график">
+        <input type="checkbox" id="graph-toggle" checked aria-label="Показать/скрыть график">
+        <span>График</span>
+      </label>
+      <label style="font-size:12px;color:#8b949e;display:flex;align-items:center;gap:4px">
+        Срез:
+        <select id="graph-interval" style="font-size:12px;padding:2px 6px;background:#161b22;border:1px solid #30363d;border-radius:4px;color:#e6edf3">
+          <option value="60">1 мин</option>
+          <option value="300">5 мин</option>
+          <option value="600" selected>10 мин</option>
+          <option value="1800">30 мин</option>
+          <option value="3600">1 час</option>
+        </select>
+      </label>
+      <label class="switch" style="margin:0" title="Показать/скрыть график">
+        <input type="checkbox" id="graph-toggle" checked aria-label="Показать/скрыть график">
+        <span>График</span>
+      </label>
+    </div>
   </div>
   <div class="combined-graph-wrap" id="combined-graph-wrap" style="margin-bottom:24px">
     <canvas id="combined-graph" style="width:100%;height:300px"></canvas>
@@ -358,9 +374,12 @@ setInterval(() => {
 
 /* Combined 24h graph */
 let combinedGraphVisible = true;
+let graphInterval = 600; // seconds, default 10 min
 
 function loadCombinedGraph(){
-  fetch("/api/history/combined?hours=24&interval=600")
+  const intervalSel = $("graph-interval");
+  if (intervalSel) graphInterval = parseInt(intervalSel.value, 10) || 600;
+  fetch("/api/history/combined?hours=24&interval=" + graphInterval)
     .then(r => r.json())
     .then(drawCombinedGraph)
     .catch(() => {});
@@ -468,6 +487,7 @@ function drawCombinedGraph(data){
 function initGraphToggle(){
   const toggle = $("graph-toggle");
   const wrap = $("combined-graph-wrap");
+  const intervalSel = $("graph-interval");
   if (!toggle || !wrap) return;
   toggle.checked = combinedGraphVisible;
   toggle.onchange = () => {
@@ -479,6 +499,10 @@ function initGraphToggle(){
       wrap.style.display = "none";
     }
   };
+  if (intervalSel) {
+    intervalSel.value = String(graphInterval);
+    intervalSel.onchange = () => loadCombinedGraph();
+  }
 }
 
 // Re-draw graph when unit changes
