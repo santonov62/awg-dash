@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Read-only AmneziaWG dashboard.
+
+Reads peer state with `docker exec <container> awg show <iface> dump` and
+serves it over HTTP. It never writes to the interface, the container or
+awg0.conf -- there is no code path that modifies VPN state.
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CONTAINER = os.environ.get("AWG_CONTAINER", "amnezia-awg2")
+IFACE = os.environ.get("AWG_IFACE", "awg0")
+BIND = os.environ.get("AWG_DASH_BIND", "127.0.0.1")
+PORT = int(os.environ.get("AWG_DASH_PORT", "8099"))
+SAMPLE = float(os.environ.get("AWG_DASH_SAMPLE", "2"))
+
+HISTORY = 900             # 900 samples * 2s = 30 minutes (live sparkline)
+ONLINE_WINDOW = 180       # handshake fresher than this counts as connected
+NAMES_EVERY = 15          # refresh clientsTable every N samples
+FULL_ENDPOINT = os.environ.get("AWG_DASH_FULL_ENDPOINT") == "1"
+DB_PATH = os.environ.get("AWG_DASH_DB", "/opt/awg-dash/history.db")
+HISTORY_RETENTION_DAYS = 2
+
+_lock = threading.Lock()
+_state = {
+    "ts": 0, "ok": False, "error": None, "peers": [],
+    "totals": {"down": 0, "up": 0, "online": 0, "total": 0},
+    "iface": IFACE, "container": CONTAINER,
+}
+_hist, _names, _prev, _session = {}, {}, {}, {}
+_page = b""
+
+# --- History DB ---
+def init_db():
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS peer_history (
+                peer_key TEXT NOT NULL,
+                bucket_ts INTEGER NOT NULL,  -- minute bucket (epoch seconds)
+                up_bps INTEGER NOT NULL,
+                down_bps INTEGER NOT NULL,
+                up_total BIGINT NOT NULL,
+                down_total BIGINT NOT NULL,
+                state TEXT NOT NULL,
+                PRIMARY KEY (peer_key, bucket_ts)
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_history_ts ON peer_history(bucket_ts)")
+        columns = {r[1] for r in con.execute("PRAGMA table_info(peer_history)")}
+        if "valid" not in columns:
+            con.execute("ALTER TABLE peer_history ADD COLUMN valid INTEGER NOT NULL DEFAULT 0")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS peer_names (
+                peer_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            )
+        """)
+        # cleanup old data
+        cutoff = int(time.time()) - HISTORY_RETENTION_DAYS * 86400
+        con.execute("DELETE FROM peer_history WHERE bucket_ts < ?", (cutoff,))
+
+
+def store_minute_bucket(now, peers):
+    """Aggregate current second into minute bucket and upsert."""
+    bucket = int(now // 60) * 60
+    with sqlite3.connect(DB_PATH) as con:
+        for p in peers:
+            k = p["key"]
+            con.execute("""
+                INSERT INTO peer_history (peer_key, bucket_ts, up_bps, down_bps, up_total, down_total, state, valid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(peer_key, bucket_ts) DO UPDATE SET
+                    up_bps=excluded.up_bps,
+                    down_bps=excluded.down_bps,
+                    up_total=excluded.up_total,
+                    down_total=excluded.down_total,
+                    state=excluded.state,
+                    valid=1
+            """, (k, bucket, int(p.get("up_bps", 0)), int(p.get("down_bps", 0)),
+                  p["rx"], p["tx"], p["state"]))
+            # store name
+            if p.get("name"):
+                con.execute("""
+                    INSERT INTO peer_names (peer_key, name) VALUES (?, ?)
+                    ON CONFLICT(peer_key) DO UPDATE SET name=excluded.name
+                """, (k, p["name"]))
+
+
+def get_history(peer_key, hours=24):
+    """peer_key can be short ID (last 10 chars) or full key."""
+    cutoff = int(time.time()) - hours * 3600
+    with sqlite3.connect(DB_PATH) as con:
+        con.row_factory = sqlite3.Row
+        # try exact match first, then suffix match
+        rows = con.execute("""
+            SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
+            FROM peer_history
+            WHERE peer_key = ? AND bucket_ts >= ? AND valid=1
+            ORDER BY bucket_ts
+        """, (peer_key, cutoff)).fetchall()
+        if not rows and len(peer_key) <= 20:
+            rows = con.execute("""
+                SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
+                FROM peer_history
+                WHERE substr(peer_key, -10) = ? AND bucket_ts >= ? AND valid=1
+                ORDER BY bucket_ts
+            """, (peer_key, cutoff)).fetchall()
+        result = [dict(r) for r in rows]
+        # Counter differences measure transferred bytes, independently of speed units.
+        full_key = peer_key
+        if len(peer_key) <= 20:
+            match = con.execute(
+                "SELECT peer_key FROM peer_history WHERE substr(peer_key, -10) = ? LIMIT 1",
+                (peer_key,)).fetchone()
+            if match:
+                full_key = match[0]
+        previous = con.execute(
+            "SELECT down_total, up_total FROM peer_history WHERE peer_key = ? AND valid=1 "
+            "AND bucket_ts < ? ORDER BY bucket_ts DESC LIMIT 1",
+            (full_key, cutoff)).fetchone()
+        last_total = previous[0] if previous else None
+        last_upload = previous[1] if previous else None
+        for row in result:
+            total = row["down_total"]
+            row["download_bytes"] = (
+                0 if last_total is None else
+                total - last_total if total >= last_total else total
+            )
+            last_total = total
+            upload = row["up_total"]
+            row["upload_bytes"] = (
+                0 if last_upload is None else
+                upload - last_upload if upload >= last_upload else upload
+            )
+            last_upload = upload
+        return result
+
+
+def get_all_names():
+    with sqlite3.connect(DB_PATH) as con:
+        rows = con.execute("SELECT peer_key, name FROM peer_names").fetchall()
+        return {k: n for k, n in rows}
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+
+def load_names():
+    """clientId -> clientName from Amnezia's clientsTable."""
+    r = run("docker", "exec", CONTAINER, "cat", "/opt/amnezia/awg/clientsTable")
+    if r.returncode != 0:
+        return {}
+    try:
+        rows = json.loads(r.stdout)
+    except ValueError:
+        return {}
+    out = {}
+    for row in rows:
+        cid = row.get("clientId")
+        name = (row.get("userData") or {}).get("clientName")
+        if cid and name:
+            out[cid] = name
+    return out
+
+
+def mask_endpoint(ep):
+    """Hide the host part of a client's public address.
+
+    The full endpoint is a real public IP of a person; only the first three
+    octets are kept, which is enough to tell clients apart.
+    """
+    if not ep or FULL_ENDPOINT:
+        return ep
+    host = ep.rsplit(":", 1)[0]
+    parts = host.split(".")
+    if len(parts) == 4:
+        parts[-1] = "x"
+        return ".".join(parts)
+    return host
+
+
+def read_peers():
+    """Parse `awg show <iface> dump`.
+
+    The first line describes the interface and differs between WireGuard and
+    every AmneziaWG version (29 tab-separated fields here), so it is skipped
+    entirely. Peer lines are a stable 8 fields across all versions.
+    """
+    r = run("docker", "exec", CONTAINER, "awg", "show", IFACE, "dump")
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "awg show failed").strip()[:300])
+
+    peers = []
+    for line in r.stdout.rstrip("\n").split("\n")[1:]:
+        f = line.split("\t")
+        if len(f) < 8:
+            continue
+        allowed = f[3]
+        ip = "" if allowed in ("(none)", "") else allowed.split(",")[0].split("/")[0]
+        peers.append({
+            "key": f[0],
+            "endpoint": None if f[2] in ("(none)", "") else f[2],
+            "ip": ip,
+            "hs": int(f[4] or 0),
+            "rx": int(f[5] or 0),
+            "tx": int(f[6] or 0),
+        })
+    return peers
+
+
+def sample():
+    now = time.time()
+    peers = read_peers()
+    out = []
+    tot_up = tot_down = 0.0
+    online = 0
+
+    for p in peers:
+        k = p["key"]
+        old = _prev.get(k)
+        if old and p["rx"] >= old[1] and p["tx"] >= old[2]:
+            dt = now - old[0]
+            up = (p["rx"] - old[1]) / dt if dt > 0 else 0.0
+            down = (p["tx"] - old[2]) / dt if dt > 0 else 0.0
+        else:
+            up = down = 0.0          # first sample, or counters reset by restart
+        _prev[k] = (now, p["rx"], p["tx"])
+
+        age = now - p["hs"] if p["hs"] else None
+        if age is None or age > ONLINE_WINDOW:
+            st = "offline"
+            _session.pop(k, None)
+        else:
+            st = "active" if up + down > 524288 else "online"
+            _session.setdefault(k, now)
+            online += 1
+
+        h = _hist.setdefault(k, deque(maxlen=HISTORY))
+        h.append([int(up), int(down)])
+
+        out.append({
+            "id": k[-10:],
+            "name": _names.get(k) or "peer-" + k[-6:],
+            "ip": p["ip"],
+            "endpoint": mask_endpoint(p["endpoint"]),
+            "up_bps": int(up),
+            "down_bps": int(down),
+            "up_total": p["rx"],      # server rx = client upload
+            "down_total": p["tx"],    # server tx = client download
+            "state": st,
+            "age": None if age is None else int(age),
+            "since": int(_session[k]) if k in _session else None,
+            "hist": list(h),
+        })
+        tot_up += up
+        tot_down += down
+
+    # online/active first, then by name within each group
+    state_order = {"active": 0, "online": 1, "offline": 2}
+    # sort: online (active+online) first by name, then offline by name
+    # active/online distinction is only for the dot color, not for ordering
+    def sort_key(p):
+        is_online = p["state"] in ("active", "online")
+        return (0 if is_online else 1, p["name"].lower())
+    out.sort(key=sort_key)
+
+    # keep raw peers (with full keys) for history storage
+    raw_peers = []
+    for p in peers:
+        # find matching output peer for name
+        name = None
+        for op in out:
+            if op["id"] == p["key"][-10:]:
+                name = op["name"]
+                break
+        raw_peers.append({
+            "key": p["key"],
+            "name": name,
+            "rx": p["rx"],
+            "tx": p["tx"],
+            "up_bps": op["up_bps"],
+            "down_bps": op["down_bps"],
+            "state": op["state"],
+        })
+
+    with _lock:
+        _state.update({
+            "ts": int(now * 1000), "ok": True, "error": None, "peers": out,
+            "totals": {"down": int(tot_down), "up": int(tot_up),
+                       "online": online, "total": len(out)},
+        })
+    return raw_peers
+
+
+def poll_forever():
+    global _names
+    init_db()
+    # load names from DB as fallback
+    try:
+        _names = get_all_names()
+    except Exception:
+        _names = {}
+    n = 0
+    last_bucket = -1
+    minute_samples = {}
+    last_cleanup = int(time.time())
+    while True:
+        if n % NAMES_EVERY == 0:
+            try:
+                _names = load_names()
+            except Exception:
+                pass
+        try:
+            now = time.time()
+            raw_peers = sample()
+            # Average all successful samples in each minute, not one instant.
+            bucket = int(now // 60)
+            if last_bucket != -1 and bucket != last_bucket:
+                averaged = []
+                for record in minute_samples.values():
+                    p = dict(record["peer"])
+                    p["up_bps"] = record["up"] / record["count"]
+                    p["down_bps"] = record["down"] / record["count"]
+                    averaged.append(p)
+                store_minute_bucket(last_bucket * 60, averaged)
+                minute_samples = {}
+            last_bucket = bucket
+            for p in raw_peers:
+                r = minute_samples.setdefault(p["key"], {"up": 0, "down": 0, "count": 0})
+                r["peer"] = p
+                r["up"] += p["up_bps"]
+                r["down"] += p["down_bps"]
+                r["count"] += 1
+            # periodic DB cleanup (once per hour)
+            if int(now) - last_cleanup > 3600:
+                cutoff = int(now) - HISTORY_RETENTION_DAYS * 86400
+                with sqlite3.connect(DB_PATH) as con:
+                    con.execute("DELETE FROM peer_history WHERE bucket_ts < ?", (cutoff,))
+                last_cleanup = int(now)
+        except Exception as e:
+            with _lock:
+                _state.update({"ts": int(time.time() * 1000), "ok": False,
+                               "error": str(e)})
+        n += 1
+        time.sleep(SAMPLE)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/":
+            self._send(200, _page, "text/html; charset=utf-8")
+        elif path == "/api/state":
+            with _lock:
+                body = json.dumps(_state, ensure_ascii=False).encode()
+            self._send(200, body, "application/json; charset=utf-8")
+        elif path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            last = -1
+            try:
+                while True:
+                    with _lock:
+                        ts = _state["ts"]
+                        body = json.dumps(_state, ensure_ascii=False)
+                    if ts != last:
+                        self.wfile.write(("data: " + body + "\n\n").encode())
+                        self.wfile.flush()
+                        last = ts
+                    time.sleep(0.5)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        elif path.startswith("/api/history"):
+            # /api/history?peer=<key>&hours=24
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            peer_key = qs.get("peer", [""])[0]
+            hours = int(qs.get("hours", ["24"])[0])
+            if not peer_key:
+                self._send(400, b"missing peer", "text/plain")
+                return
+            try:
+                data = get_history(peer_key, hours)
+                self._send(200, json.dumps(data, ensure_ascii=False).encode(),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, str(e).encode(), "text/plain")
+        else:
+            self._send(404, b"not found", "text/plain")
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    global _page, _names
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "index.html"), encoding="utf-8") as f:
+        _page = f.read().encode()
+
+    if "--once" in sys.argv:
+        _names = load_names()
+        sample()
+        time.sleep(1.0)
+        sample()
+        with _lock:
+            print(json.dumps(_state, ensure_ascii=False, indent=2))
+        return
+
+    threading.Thread(target=poll_forever, daemon=True).start()
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    srv.daemon_threads = True
+    print(f"awg-dash listening on http://{BIND}:{PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
