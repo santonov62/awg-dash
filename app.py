@@ -27,6 +27,7 @@ NAMES_EVERY = 15          # refresh clientsTable every N samples
 FULL_ENDPOINT = os.environ.get("AWG_DASH_FULL_ENDPOINT") == "1"
 DB_PATH = os.environ.get("AWG_DASH_DB", "/opt/awg-dash/history.db")
 HISTORY_RETENTION_DAYS = 2
+SPEED_AVG_WINDOW = 5      # number of samples to average (5 * 2s = 10 seconds)
 
 _lock = threading.Lock()
 _state = {
@@ -35,6 +36,7 @@ _state = {
     "iface": IFACE, "container": CONTAINER,
 }
 _hist, _names, _prev, _session = {}, {}, {}, {}
+_speed_hist = {}  # peer_key -> deque of (up, down) for averaging
 _page = b""
 
 # --- History DB ---
@@ -243,16 +245,23 @@ def sample():
             _session.setdefault(k, now)
             online += 1
 
+        # Track instantaneous speed for sparkline history
         h = _hist.setdefault(k, deque(maxlen=HISTORY))
         h.append([int(up), int(down)])
+
+        # Track speed history for averaging (10-second window = 5 samples)
+        sh = _speed_hist.setdefault(k, deque(maxlen=SPEED_AVG_WINDOW))
+        sh.append((up, down))
+        avg_up = sum(s[0] for s in sh) / len(sh)
+        avg_down = sum(s[1] for s in sh) / len(sh)
 
         out.append({
             "id": k[-10:],
             "name": _names.get(k) or "peer-" + k[-6:],
             "ip": p["ip"],
             "endpoint": mask_endpoint(p["endpoint"]),
-            "up_bps": int(up),
-            "down_bps": int(down),
+            "up_bps": int(avg_up),
+            "down_bps": int(avg_down),
             "up_total": p["rx"],      # server rx = client upload
             "down_total": p["tx"],    # server tx = client download
             "state": st,
@@ -260,8 +269,8 @@ def sample():
             "since": int(_session[k]) if k in _session else None,
             "hist": list(h),
         })
-        tot_up += up
-        tot_down += down
+        tot_up += avg_up
+        tot_down += avg_down
 
     # online/active first, then by total downloaded traffic descending within each group
     def sort_key(p):
