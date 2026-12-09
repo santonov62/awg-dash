@@ -107,8 +107,14 @@ table{width:100%;border-collapse:collapse}
   <div class="err" id="err"></div>
 
   <!-- Combined 24h graph -->
-  <div class="kicker" style="margin:16px 0 6px">Скачивание за 24 часа</div>
-  <div class="combined-graph-wrap" style="margin-bottom:24px">
+  <div class="kicker" style="margin:16px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <span>Скачивание за 24 часа</span>
+    <label class="switch" style="margin:0" title="Показать/скрыть график">
+      <input type="checkbox" id="graph-toggle" checked aria-label="Показать/скрыть график">
+      <span>График</span>
+    </label>
+  </div>
+  <div class="combined-graph-wrap" id="combined-graph-wrap" style="margin-bottom:24px">
     <canvas id="combined-graph" style="width:100%;height:300px"></canvas>
     <div id="combined-legend" class="combined-legend" style="margin-top:8px"></div>
   </div>
@@ -351,6 +357,8 @@ setInterval(() => {
 }, 60000);
 
 /* Combined 24h graph */
+let combinedGraphVisible = true;
+
 function loadCombinedGraph(){
   fetch("/api/history/combined?hours=24&interval=300")
     .then(r => r.json())
@@ -361,11 +369,20 @@ function loadCombinedGraph(){
 function drawCombinedGraph(data){
   const cv = $("combined-graph");
   const legend = $("combined-legend");
+  const wrap = $("combined-graph-wrap");
   if (!cv || !data || !data.peers) return;
+
+  // Toggle visibility
+  if (!combinedGraphVisible) {
+    if (wrap) wrap.style.display = "none";
+    return;
+  }
+  if (wrap) wrap.style.display = "block";
 
   const peers = Object.values(data.peers).filter(p => p.data && p.data.length);
   if (!peers.length) { legend.textContent = "Нет данных"; return; }
 
+  const bits = useBits();
   const w = cv.clientWidth, h = cv.clientHeight;
   const dpr = window.devicePixelRatio || 1;
   cv.width = w * dpr; cv.height = h * dpr;
@@ -403,17 +420,19 @@ function drawCombinedGraph(data){
   c.strokeStyle = "#30363d";
   c.beginPath(); c.moveTo(gx, gy); c.lineTo(gx, gy + gh); c.lineTo(gx + gw, gy + gh); c.stroke();
 
-  // Y labels (kbps -> mbps)
+  // Y labels - respect unit toggle
   c.fillStyle = "#8b949e"; c.font = "11px monospace"; c.textAlign = "right"; c.textBaseline = "middle";
   for (let i = 0; i <= 4; i++) {
     const val = maxVal * (1 - i / 4);
     const y = gy + i * gh / 4;
-    c.fillText((val >= 1000 ? (val/1000).toFixed(1) + " Mbps" : val.toFixed(0) + " Kbps"), gx - 8, y);
+    const label = bits 
+      ? (val >= 1000 ? (val/1000).toFixed(1) + " Мбит/с" : val.toFixed(0) + " Кбит/с")
+      : (val >= 125 ? (val/125).toFixed(1) + " МБ/с" : (val/125).toFixed(1) + " КБ/с");
+    c.fillText(label, gx - 8, y);
   }
 
   // X labels (hours)
   c.textAlign = "center"; c.textBaseline = "top";
-  const now = Date.now();
   for (let i = 0; i <= 6; i++) {
     const ts = minTime + (maxTime - minTime) * i / 6;
     const x = gx + i * gw / 6;
@@ -445,6 +464,31 @@ function drawCombinedGraph(data){
   ).join("");
 }
 
+// Graph toggle
+function initGraphToggle(){
+  const toggle = $("graph-toggle");
+  const wrap = $("combined-graph-wrap");
+  if (!toggle || !wrap) return;
+  toggle.checked = combinedGraphVisible;
+  toggle.onchange = () => {
+    combinedGraphVisible = toggle.checked;
+    if (combinedGraphVisible) {
+      wrap.style.display = "block";
+      loadCombinedGraph();
+    } else {
+      wrap.style.display = "none";
+    }
+  };
+}
+
+// Re-draw graph when unit changes
+const originalSetUseBits = setUseBits;
+setUseBits = function(v){
+  originalSetUseBits(v);
+  if (combinedGraphVisible) loadCombinedGraph();
+};
+
+initGraphToggle();
 fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
 loadCombinedGraph();
 setInterval(loadCombinedGraph, 300000); // refresh every 5 min

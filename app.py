@@ -168,19 +168,24 @@ def get_combined_history(hours=24, interval=300):
         
         result = {"interval": interval, "peers": {}}
         
-        # Generate colors using a hash of the peer key
-        def hash_color(key):
-            h = 0
-            for ch in key:
-                h = (h * 31 + ord(ch)) & 0xffffffff
-            # Generate nice HSL colors
-            hue = h % 360
-            return f"hsl({hue}, 65%, 45%)"
+        # Fixed distinct color palette for consistent, non-colliding colors
+        COLOR_PALETTE = [
+            "#3fb950",  # green
+            "#58a6ff",  # blue
+            "#d29922",  # gold
+            "#f85149",  # red
+            "#a371f7",  # purple
+            "#39c5cf",  # cyan
+            "#f78166",  # orange
+            "#8b949e",  # gray
+            "#ff7b72",  # light red
+            "#7ee787",  # light green
+        ]
         
-        for peer in peers:
+        for idx, peer in enumerate(peers):
             peer_key = peer["peer_key"]
             name = peer["name"] or peer_key[-10:]
-            color = hash_color(peer_key)
+            color = COLOR_PALETTE[idx % len(COLOR_PALETTE)]
             
             # Query minute buckets for this peer
             rows = con.execute("""
@@ -213,7 +218,7 @@ def get_combined_history(hours=24, interval=300):
             if data_points:
                 result["peers"][peer_key[-10:]] = {
                     "name": name,
-                    "color": hash_color(peer_key),
+                    "color": color,
                     "data": data_points
                 }
         
