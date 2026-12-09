@@ -253,7 +253,7 @@ def sample():
             avg_down = sum(s[1] for s in sh) / len(sh)
 
             # Active/online based on AVERAGED speed
-            st = "active" if avg_up + avg_down > 204800 else "online"
+            st = "active" if avg_up + avg_down > 102400 else "online"
             _session.setdefault(k, now)
             online += 1
 
