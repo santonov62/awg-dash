@@ -106,6 +106,13 @@ table{width:100%;border-collapse:collapse}
 
   <div class="err" id="err"></div>
 
+  <!-- Combined 24h graph -->
+  <div class="kicker" style="margin:16px 0 6px">Скачивание за 24 часа</div>
+  <div class="combined-graph-wrap" style="margin-bottom:24px">
+    <canvas id="combined-graph" style="width:100%;height:300px"></canvas>
+    <div id="combined-legend" class="combined-legend" style="margin-top:8px"></div>
+  </div>
+
   <!-- Daily summary bar -->
   <div class="kicker" style="margin:16px 0 6px">За 24 часа</div>
   <div class="daily-bar" id="daily-bar" aria-label="Статистика за 24ч"></div>
@@ -343,8 +350,104 @@ setInterval(() => {
   if (lastState) lastState.peers.forEach(loadDaily);
 }, 60000);
 
-initUnitToggle();
+/* Combined 24h graph */
+function loadCombinedGraph(){
+  fetch("/api/history/combined?hours=24&interval=300")
+    .then(r => r.json())
+    .then(drawCombinedGraph)
+    .catch(() => {});
+}
+
+function drawCombinedGraph(data){
+  const cv = $("combined-graph");
+  const legend = $("combined-legend");
+  if (!cv || !data || !data.peers) return;
+
+  const peers = Object.values(data.peers).filter(p => p.data && p.data.length);
+  if (!peers.length) { legend.textContent = "Нет данных"; return; }
+
+  const w = cv.clientWidth, h = cv.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = h * dpr;
+  cv.style.width = w + "px"; cv.style.height = h + "px";
+  const c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+
+  // Find min/max values
+  let maxVal = 0, minTime = Infinity, maxTime = -Infinity;
+  peers.forEach(p => {
+    p.data.forEach(([t, v]) => {
+      if (v > maxVal) maxVal = v;
+      if (t < minTime) minTime = t;
+      if (t > maxTime) maxTime = t;
+    });
+  });
+  if (maxVal === 0) maxVal = 1;
+
+  // Padding
+  const pad = {top: 20, right: 120, bottom: 40, left: 60};
+  const gx = pad.left, gy = pad.top;
+  const gw = w - pad.left - pad.right, gh = h - pad.top - pad.bottom;
+
+  // Grid & axes
+  c.strokeStyle = "#222a35"; c.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = gy + i * gh / 4;
+    c.beginPath(); c.moveTo(gx, y); c.lineTo(gx + gw, y); c.stroke();
+  }
+  for (let i = 0; i <= 6; i++) {
+    const x = gx + i * gw / 6;
+    c.beginPath(); c.moveTo(x, gy); c.lineTo(x, gy + gh); c.stroke();
+  }
+  c.strokeStyle = "#30363d";
+  c.beginPath(); c.moveTo(gx, gy); c.lineTo(gx, gy + gh); c.lineTo(gx + gw, gy + gh); c.stroke();
+
+  // Y labels (kbps -> mbps)
+  c.fillStyle = "#8b949e"; c.font = "11px monospace"; c.textAlign = "right"; c.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const val = maxVal * (1 - i / 4);
+    const y = gy + i * gh / 4;
+    c.fillText((val >= 1000 ? (val/1000).toFixed(1) + " Mbps" : val.toFixed(0) + " Kbps"), gx - 8, y);
+  }
+
+  // X labels (hours)
+  c.textAlign = "center"; c.textBaseline = "top";
+  const now = Date.now();
+  for (let i = 0; i <= 6; i++) {
+    const ts = minTime + (maxTime - minTime) * i / 6;
+    const x = gx + i * gw / 6;
+    const d = new Date(ts);
+    c.fillText(d.getHours().toString().padStart(2,"0") + ":00", x, gy + gh + 4);
+  }
+
+  // Draw lines
+  const y = v => gy + gh - (v / maxVal) * gh;
+  const x = (t, idx, n) => gx + (idx / (n - 1)) * gw;
+
+  peers.forEach(p => {
+    if (!p.data.length) return;
+    c.beginPath();
+    p.data.forEach(([t, v], i) => {
+      const xi = x(t, i, p.data.length), yy = y(v);
+      i === 0 ? c.moveTo(xi, yy) : c.lineTo(xi, yy);
+    });
+    c.strokeStyle = p.color; c.lineWidth = 2; c.lineCap = "round"; c.lineJoin = "round";
+    c.stroke();
+  });
+
+  // Legend
+  legend.innerHTML = peers.map(p =>
+    '<span style="display:inline-flex;align-items:center;gap:6px;margin-right:16px">' +
+      '<span style="width:12px;height:12px;border-radius:2px;background:' + p.color + '"></span>' +
+      '<span style="font-size:12px;color:#e6edf3">' + p.name + '</span>' +
+    '</span>'
+  ).join("");
+}
+
 fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
+loadCombinedGraph();
+setInterval(loadCombinedGraph, 300000); // refresh every 5 min
 connect();
 </script>
 </body>

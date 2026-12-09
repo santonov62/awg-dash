@@ -145,6 +145,81 @@ def get_history(peer_key, hours=24):
         return result
 
 
+def get_combined_history(hours=24, interval=300):
+    """Return aggregated download speed for all peers over the last N hours,
+    aggregated into intervals of given seconds (default 300 = 5 min).
+    Returns:
+      {
+        "interval": 300,
+        "peers": {
+          "peer_id": {"name": "...", "color": "#...", "data": [[ts, down_kbps], ...]},
+          ...
+        }
+      }
+    """
+    cutoff = int(time.time()) - hours * 3600
+    bucket_start = (cutoff // interval) * interval
+    with sqlite3.connect(DB_PATH) as con:
+        con.row_factory = sqlite3.Row
+        # Get all valid peer keys and their names
+        peers = con.execute("""
+            SELECT DISTINCT peer_key, name FROM peer_names
+        """).fetchall()
+        
+        result = {"interval": interval, "peers": {}}
+        
+        # Generate colors using a hash of the peer key
+        def hash_color(key):
+            h = 0
+            for ch in key:
+                h = (h * 31 + ord(ch)) & 0xffffffff
+            # Generate nice HSL colors
+            hue = h % 360
+            return f"hsl({hue}, 65%, 45%)"
+        
+        for peer in peers:
+            peer_key = peer["peer_key"]
+            name = peer["name"] or peer_key[-10:]
+            color = hash_color(peer_key)
+            
+            # Query minute buckets for this peer
+            rows = con.execute("""
+                SELECT bucket_ts, down_bps
+                FROM peer_history
+                WHERE peer_key = ? AND bucket_ts >= ? AND valid=1
+                ORDER BY bucket_ts
+            """, (peer_key, cutoff)).fetchall()
+            
+            if not rows:
+                continue
+            
+            # Aggregate into intervals
+            interval_data = {}
+            for row in rows:
+                ts = row["bucket_ts"]
+                # Align to interval boundary
+                interval_ts = (ts // interval) * interval
+                if interval_ts not in interval_data:
+                    interval_data[interval_ts] = {"sum": 0, "count": 0}
+                interval_data[interval_ts]["sum"] += row["down_bps"]
+                interval_data[interval_ts]["count"] += 1
+            
+            # Convert to [[ts, kbps], ...]
+            data_points = []
+            for ts in sorted(interval_data.keys()):
+                kbps = interval_data[ts]["sum"] / interval_data[ts]["count"] / 1000  # bps -> kbps
+                data_points.append([ts * 1000, round(kbps, 1)])  # JS expects ms
+            
+            if data_points:
+                result["peers"][peer_key[-10:]] = {
+                    "name": name,
+                    "color": hash_color(peer_key),
+                    "data": data_points
+                }
+        
+        return result
+
+
 def get_all_names():
     with sqlite3.connect(DB_PATH) as con:
         rows = con.execute("SELECT peer_key, name FROM peer_names").fetchall()
@@ -399,6 +474,19 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.5)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        elif path.startswith("/api/history/combined"):
+            # /api/history/combined?hours=24&interval=300
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            hours = int(qs.get("hours", ["24"])[0])
+            interval = int(qs.get("interval", ["300"])[0])  # seconds, default 5 min
+            try:
+                data = get_combined_history(hours, interval)
+                self._send(200, json.dumps(data, ensure_ascii=False).encode(),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, str(e).encode(), "text/plain")
 
         elif path.startswith("/api/history"):
             # /api/history?peer=<key>&hours=24
