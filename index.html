@@ -496,14 +496,23 @@ function initGraphToggle(){
   const wrap = $("combined-graph-wrap");
   const intervalSel = $("graph-interval");
   if (!toggle || !wrap) return;
+
+  // Restore from localStorage
+  const saved = localStorage.getItem('graph_visible');
+  if (saved !== null) {
+    combinedGraphVisible = saved === 'true';
+  }
   toggle.checked = combinedGraphVisible;
+  wrap.style.display = combinedGraphVisible ? 'block' : 'none';
+
   toggle.onchange = () => {
     combinedGraphVisible = toggle.checked;
+    localStorage.setItem('graph_visible', combinedGraphVisible);
     if (combinedGraphVisible) {
-      wrap.style.display = "block";
+      wrap.style.display = 'block';
       loadCombinedGraph();
     } else {
-      wrap.style.display = "none";
+      wrap.style.display = 'none';
     }
   };
   if (intervalSel) {
