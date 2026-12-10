@@ -183,6 +183,16 @@ function bytes(b){
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
 }
+
+// Always display traffic in bytes (KB/MB/GB), ignoring unit toggle
+function trafficBytes(b){
+  if (!b) return "0";
+  let v = b;
+  let i = 0;
+  const u = ["Б","КБ","МБ","ГБ","ТБ"];
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
+}
 function dur(s){
   if (s == null) return "—";
   if (s < 60) return s + " с";
@@ -228,8 +238,8 @@ function renderDaily(id, data){
   container.style.flexDirection = 'column';
   container.style.gap = '6px';
   container.innerHTML = '<div style="display:flex;gap:12px;align-items:center;white-space:nowrap;font-size:14px;font-weight:600">' +
-    '<span class="down">↓ ' + bytes(downloaded) + '</span>' +
-    '<span class="up">↑ ' + bytes(uploaded) + '</span></div>';
+    '<span class="down">↓ ' + trafficBytes(downloaded) + '</span>' +
+    '<span class="up">↑ ' + trafficBytes(uploaded) + '</span></div>';
 }
 function dailyCard(peer){
   const el = document.createElement("div");
@@ -330,7 +340,7 @@ function render(st){
       '<td><div class="name">' + esc(p.name) + '</div>' +
         '<div class="meta">' + esc(p.ip || "—") +
         (p.endpoint ? " · " + esc(p.endpoint) : "") +
-        " · " + esc(bytes(p.down_total)) + " / " + esc(bytes(p.up_total)) + '</div></td>' +
+        " · " + esc(trafficBytes(p.down_total)) + " / " + esc(trafficBytes(p.up_total)) + '</div></td>' +
       '<td class="num down">' + rate(p.down_bps) + '</td>' +
       '<td class="num up">' + rate(p.up_bps) + '</td>' +
       '<td title="' + sessTitle + '">' + sess + '</td>' +
