@@ -234,24 +234,13 @@ function renderDaily(id, data){
   if (!container) return;
   if (!data.length) { container.textContent = "Сбор данных: первая точка через минуту"; return; }
   
-  // Check for cycle info (fixed day boundaries)
-  const cycle = data[0] && data[0]._cycle;
-  let label = "За 24 часа";
-  if (cycle && cycle.day_start && cycle.day_end) {
-    const start = new Date(cycle.day_start * 1000);
-    const end = new Date(cycle.day_end * 1000);
-    const fmt = d => d.getDate() + "." + (d.getMonth()+1).toString().padStart(2,"0") + " " + d.getHours().toString().padStart(2,"0") + ":00";
-    label = "За " + fmt(start) + " — " + fmt(end);
-  }
-  
   const downloaded = data.reduce((a, d) => a + (d.download_bytes || 0), 0);
   const uploaded = data.reduce((a, d) => a + (d.upload_bytes || 0), 0);
   container.style.flexDirection = 'column';
   container.style.gap = '6px';
   container.innerHTML = '<div style="display:flex;gap:12px;align-items:center;white-space:nowrap;font-size:14px;font-weight:600">' +
     '<span class="down">↓ ' + trafficBytes(downloaded) + '</span>' +
-    '<span class="up">↑ ' + trafficBytes(uploaded) + '</span></div>' +
-    '<div style="font-size:11px;color:#8b949e;margin-top:4px">' + label + '</div>';
+    '<span class="up">↑ ' + trafficBytes(uploaded) + '</span></div>';
 }
 function dailyCard(peer){
   const el = document.createElement("div");
