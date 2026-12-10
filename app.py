@@ -95,26 +95,56 @@ def store_minute_bucket(now, peers):
                 """, (k, p["name"]))
 
 
-def get_history(peer_key, hours=24):
-    """peer_key can be short ID (last 10 chars) or full key."""
-    cutoff = int(time.time()) - hours * 3600
+def get_history(peer_key, hours=24, cycle_hour=None):
+    """
+    peer_key can be short ID (last 10 chars) or full key.
+    If cycle_hour is set (0-23), use fixed daily cycle at that hour in Moscow time (UTC+3).
+    Otherwise use sliding window of 'hours'.
+    """
+    now = time.time()
+    
+    if cycle_hour is not None:
+        # Fixed daily cycle in Moscow time (UTC+3)
+        # Moscow is UTC+3
+        msk_offset = 3 * 3600
+        # Current time in MSK
+        msk_now = now + msk_offset
+        # Start of current day in MSK at cycle_hour
+        msk_day_start = int(msk_now // 86400) * 86400 + cycle_hour * 3600
+        # If current MSK hour < cycle_hour, we're in the previous day
+        msk_hour = int((msk_now % 86400) // 3600)
+        if msk_hour < cycle_hour:
+            msk_day_start -= 86400
+        day_start = msk_day_start - msk_offset  # convert back to UTC
+        day_end = day_start + 86400
+        
+        start_ts = day_start
+        end_ts = day_end
+        cycle_info = {"day_start": day_start, "day_end": day_end}
+    else:
+        # Sliding window
+        start_ts = int(now) - hours * 3600
+        end_ts = int(now)
+        cycle_info = None
+    
     with sqlite3.connect(DB_PATH) as con:
         con.row_factory = sqlite3.Row
         # try exact match first, then suffix match
         rows = con.execute("""
             SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
             FROM peer_history
-            WHERE peer_key = ? AND bucket_ts >= ? AND valid=1
+            WHERE peer_key = ? AND bucket_ts >= ? AND bucket_ts < ? AND valid=1
             ORDER BY bucket_ts
-        """, (peer_key, cutoff)).fetchall()
+        """, (peer_key, start_ts, end_ts)).fetchall()
         if not rows and len(peer_key) <= 20:
             rows = con.execute("""
                 SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
                 FROM peer_history
-                WHERE substr(peer_key, -10) = ? AND bucket_ts >= ? AND valid=1
+                WHERE substr(peer_key, -10) = ? AND bucket_ts >= ? AND bucket_ts < ? AND valid=1
                 ORDER BY bucket_ts
-            """, (peer_key, cutoff)).fetchall()
+            """, (peer_key, start_ts, end_ts)).fetchall()
         result = [dict(r) for r in rows]
+        
         # Counter differences measure transferred bytes, independently of speed units.
         full_key = peer_key
         if len(peer_key) <= 20:
@@ -123,25 +153,63 @@ def get_history(peer_key, hours=24):
                 (peer_key,)).fetchone()
             if match:
                 full_key = match[0]
-        previous = con.execute(
-            "SELECT down_total, up_total FROM peer_history WHERE peer_key = ? AND valid=1 "
-            "AND bucket_ts < ? ORDER BY bucket_ts DESC LIMIT 1",
-            (full_key, cutoff)).fetchone()
-        last_total = previous[0] if previous else None
-        last_upload = previous[1] if previous else None
+        
+        # For cycle mode, get the totals at day boundaries
+        if cycle_info:
+            # Get totals at day_start (first record >= day_start)
+            first = con.execute("""
+                SELECT down_total, up_total FROM peer_history 
+                WHERE peer_key = ? AND valid=1 AND bucket_ts >= ? 
+                ORDER BY bucket_ts ASC LIMIT 1
+            """, (full_key, cycle_info["day_start"])).fetchone()
+            
+            # Get totals at day_end (last record < day_end)
+            last = con.execute("""
+                SELECT down_total, up_total FROM peer_history 
+                WHERE peer_key = ? AND valid=1 AND bucket_ts < ? 
+                ORDER BY bucket_ts DESC LIMIT 1
+            """, (full_key, cycle_info["day_end"])).fetchone()
+            
+            start_down = first[0] if first else None
+            start_up = first[1] if first else None
+            end_down = last[0] if last else None
+            end_up = last[1] if last else None
+        else:
+            # Sliding window: get previous record before cutoff
+            previous = con.execute(
+                "SELECT down_total, up_total FROM peer_history WHERE peer_key = ? AND valid=1 "
+                "AND bucket_ts < ? ORDER BY bucket_ts DESC LIMIT 1",
+                (full_key, start_ts)).fetchone()
+            start_down = previous[0] if previous else None
+            start_up = previous[1] if previous else None
+            end_down = None
+            end_up = None
+        
+        result = [dict(r) for r in rows]
+        
+        # Calculate deltas
+        last_down = start_down
+        last_up = start_up
         for row in result:
             total = row["down_total"]
-            row["download_bytes"] = (
-                0 if last_total is None else
-                total - last_total if total >= last_total else total
-            )
-            last_total = total
+            if last_down is None:
+                row["download_bytes"] = 0
+            else:
+                row["download_bytes"] = total - last_down if total >= last_down else total
+            last_down = total
+            
             upload = row["up_total"]
-            row["upload_bytes"] = (
-                0 if last_upload is None else
-                upload - last_upload if upload >= last_upload else upload
-            )
-            last_upload = upload
+            if last_up is None:
+                row["upload_bytes"] = 0
+            else:
+                row["upload_bytes"] = upload - last_up if upload >= last_up else upload
+            last_up = upload
+        
+        if cycle_info:
+            # Add cycle info to first row for frontend
+            if result:
+                result[0]["_cycle"] = cycle_info
+        
         return result
 
 
@@ -494,16 +562,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, str(e).encode(), "text/plain")
 
         elif path.startswith("/api/history"):
-            # /api/history?peer=<key>&hours=24
+            # /api/history?peer=<key>&hours=24&cycle_hour=6
             from urllib.parse import urlparse, parse_qs
             qs = parse_qs(urlparse(self.path).query)
             peer_key = qs.get("peer", [""])[0]
             hours = int(qs.get("hours", ["24"])[0])
+            cycle_hour = qs.get("cycle_hour")
+            cycle_hour = int(cycle_hour[0]) if cycle_hour else None
             if not peer_key:
                 self._send(400, b"missing peer", "text/plain")
                 return
             try:
-                data = get_history(peer_key, hours)
+                data = get_history(peer_key, hours, cycle_hour)
                 self._send(200, json.dumps(data, ensure_ascii=False).encode(),
                            "application/json; charset=utf-8")
             except Exception as e:
