@@ -216,6 +216,7 @@ def get_history(peer_key, hours=24, cycle_hour=None):
 def get_combined_history(hours=24, interval=300):
     """Return aggregated download speed for all peers over the last N hours,
     aggregated into intervals of given seconds (default 300 = 5 min).
+    Offline periods and missing minute samples separate online segments with null.
     Returns:
       {
         "interval": 300,
@@ -225,8 +226,8 @@ def get_combined_history(hours=24, interval=300):
         }
       }
     """
-    cutoff = int(time.time()) - hours * 3600
-    bucket_start = (cutoff // interval) * interval
+    now = int(time.time())
+    cutoff = now - hours * 3600
     with sqlite3.connect(DB_PATH) as con:
         con.row_factory = sqlite3.Row
         # Get all valid peer keys and their names
@@ -234,7 +235,8 @@ def get_combined_history(hours=24, interval=300):
             SELECT DISTINCT peer_key, name FROM peer_names
         """).fetchall()
         
-        result = {"interval": interval, "peers": {}}
+        result = {"interval": interval, "start": cutoff * 1000,
+                  "end": now * 1000, "peers": {}}
         
         # Fixed distinct color palette for consistent, non-colliding colors
         COLOR_PALETTE = [
@@ -250,38 +252,63 @@ def get_combined_history(hours=24, interval=300):
             "#7ee787",  # light green
         ]
         
+        color_overrides = {
+            "1NvKFtxkI=": "#8b949e",  # iPhone 14 pro: gray
+            "zImp5LsTg=": "#a371f7",  # Honor: purple
+        }
+
         for idx, peer in enumerate(peers):
             peer_key = peer["peer_key"]
             name = peer["name"] or peer_key[-10:]
-            color = COLOR_PALETTE[idx % len(COLOR_PALETTE)]
+            color = color_overrides.get(
+                peer_key[-10:], COLOR_PALETTE[idx % len(COLOR_PALETTE)]
+            )
             
             # Query minute buckets for this peer
             rows = con.execute("""
-                SELECT bucket_ts, down_bps
+                SELECT bucket_ts, down_bps, state
                 FROM peer_history
-                WHERE peer_key = ? AND bucket_ts >= ? AND valid=1
+                WHERE peer_key = ? AND bucket_ts >= ? AND bucket_ts <= ? AND valid=1
                 ORDER BY bucket_ts
-            """, (peer_key, cutoff)).fetchall()
+            """, (peer_key, cutoff, now)).fetchall()
             
             if not rows:
                 continue
             
-            # Aggregate into intervals
-            interval_data = {}
+            # Aggregate each uninterrupted online run independently, even when
+            # an offline gap falls inside a single selected graph interval.
+            data_points = []
+            group = None
+            previous_ts = None
+
+            def flush_group():
+                if group is not None:
+                    kbps = round(group["sum"] / group["count"] / 1000, 1)
+                    data_points.append([group["start"] * 1000, kbps])
+                    if group["end"] != group["start"]:
+                        data_points.append([group["end"] * 1000, kbps])
+
             for row in rows:
                 ts = row["bucket_ts"]
-                # Align to interval boundary
+                if previous_ts is not None and ts - previous_ts > 60:
+                    flush_group()
+                    group = None
+                    data_points.append([(previous_ts + 60) * 1000, None])
+                previous_ts = ts
+                if row["state"] not in ("active", "online"):
+                    flush_group()
+                    group = None
+                    data_points.append([ts * 1000, None])
+                    continue
                 interval_ts = (ts // interval) * interval
-                if interval_ts not in interval_data:
-                    interval_data[interval_ts] = {"sum": 0, "count": 0}
-                interval_data[interval_ts]["sum"] += row["down_bps"]
-                interval_data[interval_ts]["count"] += 1
-            
-            # Convert to [[ts, kbps], ...]
-            data_points = []
-            for ts in sorted(interval_data.keys()):
-                kbps = interval_data[ts]["sum"] / interval_data[ts]["count"] / 1000  # bps -> kbps
-                data_points.append([ts * 1000, round(kbps, 1)])  # JS expects ms
+                if group is None or group["bucket"] != interval_ts:
+                    flush_group()
+                    group = {"bucket": interval_ts, "start": ts, "end": ts,
+                             "sum": 0, "count": 0}
+                group["end"] = ts
+                group["sum"] += row["down_bps"]
+                group["count"] += 1
+            flush_group()
             
             if data_points:
                 result["peers"][peer_key[-10:]] = {

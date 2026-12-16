@@ -421,11 +421,13 @@ function drawCombinedGraph(data){
   let maxVal = 0, minTime = Infinity, maxTime = -Infinity;
   peers.forEach(p => {
     p.data.forEach(([t, v]) => {
-      if (v > maxVal) maxVal = v;
+      if (v !== null && v > maxVal) maxVal = v;
       if (t < minTime) minTime = t;
       if (t > maxTime) maxTime = t;
     });
   });
+  if (Number.isFinite(data.start)) minTime = data.start;
+  if (Number.isFinite(data.end)) maxTime = data.end;
   if (maxVal === 0) maxVal = 1;
 
   // Padding
@@ -463,19 +465,30 @@ function drawCombinedGraph(data){
     const ts = minTime + (maxTime - minTime) * i / 6;
     const x = gx + i * gw / 6;
     const d = new Date(ts);
-    c.fillText(d.getHours().toString().padStart(2,"0") + ":00", x, gy + gh + 4);
+    c.fillText(d.getHours().toString().padStart(2,"0") + ":" + d.getMinutes().toString().padStart(2,"0"), x, gy + gh + 4);
   }
 
   // Draw lines
   const y = v => gy + gh - (v / maxVal) * gh;
-  const x = (t, idx, n) => gx + (idx / (n - 1)) * gw;
+  const x = t => gx + ((t - minTime) / Math.max(1, maxTime - minTime)) * gw;
 
   peers.forEach(p => {
     if (!p.data.length) return;
     c.beginPath();
-    p.data.forEach(([t, v], i) => {
-      const xi = x(t, i, p.data.length), yy = y(v);
-      i === 0 ? c.moveTo(xi, yy) : c.lineTo(xi, yy);
+    let connected = false;
+    p.data.forEach(([t, v]) => {
+      if (v === null || !Number.isFinite(v)) {
+        connected = false;
+        return;
+      }
+      const xi = x(t), yy = y(v);
+      if (connected) c.lineTo(xi, yy);
+      else {
+        c.moveTo(xi, yy);
+        c.arc(xi, yy, 1, 0, Math.PI * 2);
+        c.moveTo(xi, yy);
+      }
+      connected = true;
     });
     c.strokeStyle = p.color; c.lineWidth = 2; c.lineCap = "round"; c.lineJoin = "round";
     c.stroke();
