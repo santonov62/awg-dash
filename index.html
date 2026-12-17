@@ -532,6 +532,22 @@ function initGraphToggle(){
     intervalSel.value = String(graphInterval);
     intervalSel.onchange = () => loadCombinedGraph();
   }
+  // Restore interval from localStorage
+  const savedInterval = localStorage.getItem('graph_interval');
+  if (savedInterval !== null) {
+    const val = parseInt(savedInterval, 10);
+    if (!isNaN(val)) {
+      graphInterval = val;
+      if (intervalSel) intervalSel.value = String(val);
+    }
+  }
+  if (intervalSel) {
+    intervalSel.onchange = () => {
+      graphInterval = parseInt(intervalSel.value, 10);
+      localStorage.setItem('graph_interval', String(graphInterval));
+      loadCombinedGraph();
+    };
+  }
 }
 
 // Re-draw graph when unit changes
