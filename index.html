@@ -228,19 +228,17 @@ function spark(cv, hist){
 }
 
 /* --- Daily summary card --- */
-const dailyData = new Map();
+const dailyData = new Map();  // peer id -> {down, up} in bytes
 function renderDaily(id, data){
   const container = $("dr-" + id);
   if (!container) return;
-  if (!data.length) { container.textContent = "Сбор данных: первая точка через минуту"; return; }
-  
-  const downloaded = data.reduce((a, d) => a + (d.download_bytes || 0), 0);
-  const uploaded = data.reduce((a, d) => a + (d.upload_bytes || 0), 0);
+  if (!data) { container.textContent = "Сбор данных: первая точка через минуту"; return; }
+
   container.style.flexDirection = 'column';
   container.style.gap = '6px';
   container.innerHTML = '<div style="display:flex;gap:12px;align-items:center;white-space:nowrap;font-size:14px;font-weight:600">' +
-    '<span class="down">↓ ' + trafficBytes(downloaded) + '</span>' +
-    '<span class="up">↑ ' + trafficBytes(uploaded) + '</span></div>';
+    '<span class="down">↓ ' + trafficBytes(data.down) + '</span>' +
+    '<span class="up">↑ ' + trafficBytes(data.up) + '</span></div>';
 }
 function dailyCard(peer){
   const el = document.createElement("div");
@@ -252,33 +250,36 @@ function dailyCard(peer){
     '<div class="daily-meta">' + esc(peer.ip || "—") +
     (peer.endpoint ? " · " + esc(peer.endpoint) : "") + '</div>' +
     '<div class="daily-rates" id="dr-' + esc(peer.id) + '"><span class="dim">загрузка...</span></div>';
-  el.onclick = () => loadDaily(peer);
+  el.onclick = loadDaily;
   return el;
 }
 
-function loadDaily(peer){
-  const container = $("dr-" + peer.id);
-  container.innerHTML = '<span class="dim">загрузка...</span>';
-  fetch("/api/history?peer=" + encodeURIComponent(peer.id) + "&hours=24&cycle_hour=6")
-    .then(r => r.json())
-    .then(data => {
-      dailyData.set(peer.id, data);
-      renderDaily(peer.id, data);
+/* one request returns the totals of all clients */
+function loadDaily(){
+  if (document.hidden) return;
+  const ids = () => Array.from($("daily-bar").children, c => c.dataset.key);
+  fetch("/api/daily")
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(totals => {
+      dailyData.clear();
+      Object.entries(totals).forEach(([id, t]) => dailyData.set(id, t));
+      ids().forEach(id => renderDaily(id, dailyData.get(id)));
       resortDailyBar();
     })
-    .catch(() => { container.innerHTML = '<span style="color:#f85149">ошибка</span>'; });
+    .catch(() => ids().forEach(id => {
+      $("dr-" + id).innerHTML = '<span style="color:#f85149">ошибка</span>';
+    }));
+}
+
+function dailyTraffic(id){
+  const t = dailyData.get(id);
+  return t ? t.down + t.up : 0;
 }
 
 function resortDailyBar(){
   const dailyBar = $("daily-bar");
   const cards = Array.from(dailyBar.children);
-  cards.sort((a, b) => {
-    const ad = dailyData.get(a.dataset.key);
-    const bd = dailyData.get(b.dataset.key);
-    const aTraffic = ad ? ad.reduce((s, d) => s + (d.download_bytes || 0) + (d.upload_bytes || 0), 0) : 0;
-    const bTraffic = bd ? bd.reduce((s, d) => s + (d.download_bytes || 0) + (d.upload_bytes || 0), 0) : 0;
-    return bTraffic - aTraffic;
-  });
+  cards.sort((a, b) => dailyTraffic(b.dataset.key) - dailyTraffic(a.dataset.key));
   cards.forEach(c => dailyBar.appendChild(c));
 }
 
@@ -306,16 +307,13 @@ function render(st){
   const dailyBar = $("daily-bar");
   if (!dailyBar.dataset.rendered || dailyBar.dataset.rendered !== peers.map(p => p.id).join(",")) {
     dailyBar.innerHTML = "";
-    const sortedPeers = [...peers].sort((a, b) => {
-      const ad = dailyData.get(a.id);
-      const bd = dailyData.get(b.id);
-      const aTraffic = ad ? ad.reduce((s, d) => s + (d.download_bytes || 0) + (d.upload_bytes || 0), 0) : 0;
-      const bTraffic = bd ? bd.reduce((s, d) => s + (d.download_bytes || 0) + (d.upload_bytes || 0), 0) : 0;
-      return bTraffic - aTraffic;
+    const sortedPeers = [...peers].sort((a, b) => dailyTraffic(b.id) - dailyTraffic(a.id));
+    sortedPeers.forEach(p => {
+      dailyBar.appendChild(dailyCard(p));
+      if (dailyData.has(p.id)) renderDaily(p.id, dailyData.get(p.id));
     });
-    sortedPeers.forEach(p => dailyBar.appendChild(dailyCard(p)));
     dailyBar.dataset.rendered = peers.map(p => p.id).join(",");
-    peers.forEach(loadDaily);
+    loadDaily();
   }
 
   rows.innerHTML = peers.map((p, i) => {
@@ -343,10 +341,24 @@ function render(st){
   });
 }
 
+let events = null;
 function connect(){
-  const es = new EventSource("/events");
-  es.onmessage = e => { try { render(JSON.parse(e.data)); } catch(_){} };
+  if (events || document.hidden) return;
+  events = new EventSource("/events");
+  events.onmessage = e => { try { render(JSON.parse(e.data)); } catch(_){} };
 }
+function disconnect(){
+  if (events) events.close();
+  events = null;
+}
+
+/* a hidden tab downloads nothing; it catches up when shown again */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { disconnect(); return; }
+  connect();
+  loadDaily();
+  loadCombinedGraph();
+});
 
 /* init unit toggle */
 function initUnitToggle(){
@@ -363,15 +375,14 @@ window.render = function(st){
   lastState = st;
   return originalRender(st);
 };
-setInterval(() => {
-  if (lastState) lastState.peers.forEach(loadDaily);
-}, 60000);
+setInterval(loadDaily, 60000);
 
 /* Combined 24h graph */
 let combinedGraphVisible = true;
 let graphInterval = 600; // seconds, default 10 min
 
 function loadCombinedGraph(){
+  if (document.hidden || !combinedGraphVisible) return;
   const intervalSel = $("graph-interval");
   if (intervalSel) graphInterval = parseInt(intervalSel.value, 10) || 600;
   fetch("/api/history/combined?hours=24&interval=" + graphInterval)

@@ -28,6 +28,7 @@ NAMES_EVERY = 15          # refresh clientsTable every N samples
 FULL_ENDPOINT = os.environ.get("AWG_DASH_FULL_ENDPOINT") == "1"
 DB_PATH = os.environ.get("AWG_DASH_DB", "/opt/awg-dash/history.db")
 HISTORY_RETENTION_DAYS = 2
+CYCLE_HOUR = 6            # daily traffic cards start at this hour, Moscow time
 SPEED_AVG_WINDOW = 5      # number of samples to average (5 * 2s = 10 seconds)
 
 _lock = threading.Lock()
@@ -100,6 +101,39 @@ def store_minute_bucket(now, peers):
                 """, (k, p["name"]))
 
 
+def cycle_start(now, cycle_hour):
+    """Epoch second when the current daily cycle began (Moscow time, UTC+3)."""
+    shift = cycle_hour * 3600 - 3 * 3600
+    return int((now - shift) // 86400) * 86400 + shift
+
+
+def get_daily_totals():
+    """Bytes transferred by every peer since the start of the daily cycle.
+
+    Sums counter differences between minutes. A counter lower than the previous
+    one was reset by a restart, so its whole value is new traffic.
+    """
+    start = cycle_start(time.time(), CYCLE_HOUR)
+    with sqlite3.connect(DB_PATH) as con:
+        rows = con.execute("""
+            SELECT peer_key,
+                   SUM(CASE WHEN prev_down IS NULL THEN 0
+                            WHEN down_total >= prev_down THEN down_total - prev_down
+                            ELSE down_total END),
+                   SUM(CASE WHEN prev_up IS NULL THEN 0
+                            WHEN up_total >= prev_up THEN up_total - prev_up
+                            ELSE up_total END)
+            FROM (SELECT peer_key, down_total, up_total,
+                         LAG(down_total) OVER w AS prev_down,
+                         LAG(up_total) OVER w AS prev_up
+                  FROM peer_history
+                  WHERE bucket_ts >= ? AND bucket_ts < ? AND valid=1
+                  WINDOW w AS (PARTITION BY peer_key ORDER BY bucket_ts))
+            GROUP BY peer_key
+        """, (start, start + 86400)).fetchall()
+    return {k[-10:]: {"down": down, "up": up} for k, down, up in rows}
+
+
 def get_history(peer_key, hours=24, cycle_hour=None):
     """
     peer_key can be short ID (last 10 chars) or full key.
@@ -109,18 +143,7 @@ def get_history(peer_key, hours=24, cycle_hour=None):
     now = time.time()
     
     if cycle_hour is not None:
-        # Fixed daily cycle in Moscow time (UTC+3)
-        # Moscow is UTC+3
-        msk_offset = 3 * 3600
-        # Current time in MSK
-        msk_now = now + msk_offset
-        # Start of current day in MSK at cycle_hour
-        msk_day_start = int(msk_now // 86400) * 86400 + cycle_hour * 3600
-        # If current MSK hour < cycle_hour, we're in the previous day
-        msk_hour = int((msk_now % 86400) // 3600)
-        if msk_hour < cycle_hour:
-            msk_day_start -= 86400
-        day_start = msk_day_start - msk_offset  # convert back to UTC
+        day_start = cycle_start(now, cycle_hour)
         day_end = day_start + 86400
         
         start_ts = day_start
@@ -293,17 +316,22 @@ def get_combined_history(hours=24, interval=300):
                     if group["end"] != group["start"]:
                         data_points.append([group["end"] * 1000, kbps])
 
+            def add_gap(ts):
+                # one null is enough to break the line, however long the gap
+                if not data_points or data_points[-1][1] is not None:
+                    data_points.append([ts * 1000, None])
+
             for row in rows:
                 ts = row["bucket_ts"]
                 if previous_ts is not None and ts - previous_ts > 60:
                     flush_group()
                     group = None
-                    data_points.append([(previous_ts + 60) * 1000, None])
+                    add_gap(previous_ts + 60)
                 previous_ts = ts
                 if row["state"] not in ("active", "online"):
                     flush_group()
                     group = None
-                    data_points.append([ts * 1000, None])
+                    add_gap(ts)
                     continue
                 interval_ts = (ts // interval) * interval
                 if group is None or group["bucket"] != interval_ts:
@@ -586,6 +614,13 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.5)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        elif path == "/api/daily":
+            try:
+                self._send(200, json.dumps(get_daily_totals()).encode(),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, str(e).encode(), "text/plain")
 
         elif path.startswith("/api/history/combined"):
             # /api/history/combined?hours=24&interval=300
