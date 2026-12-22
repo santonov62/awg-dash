@@ -1,24 +1,17 @@
 #!/usr/bin/env bash
-# Deploy new commits of origin/main. awg-dash-deploy.timer runs this on the
-# server from a clone that has main checked out.
-#
-# Every commit is tried once: if deploy.sh rejects it, the previous version
-# keeps working until the next commit. To try again: sudo ./deploy.sh
+# Deploy the latest origin/main. GitHub Actions runs this over SSH after every
+# merge; its key is limited to this command in /root/.ssh/authorized_keys.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+export GIT_TERMINAL_PROMPT=0
 
 main(){
-  local tried=.git/awg-dash-last-deploy new
-  git fetch -q origin main
-  new=$(git rev-parse FETCH_HEAD)
-  [ "$new" != "$(cat "$tried" 2>/dev/null)" ] || return 0
-
   if [ "$(git rev-parse --abbrev-ref HEAD)" != main ]; then
     echo "Ошибка: в $PWD должна быть открыта ветка main" >&2
     return 1
   fi
-  git merge -q --ff-only "$new"
-  echo "$new" > "$tried"
+  git fetch -q origin main
+  git merge -q --ff-only FETCH_HEAD
   echo "Выкладываю $(git log -1 --format='%h %s')"
   ./deploy.sh
 }

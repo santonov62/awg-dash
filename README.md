@@ -166,24 +166,29 @@ sudo ./deploy.sh --rollback
 
 ## Разработка и автовыкладка
 
-Разработка идёт в ветке `dev`, в `main` изменения попадают через пул-реквест `dev` → `main`. GitHub Actions запускает для него тесты. Сервер раз в минуту проверяет `main` и сам выкладывает новые коммиты через `deploy.sh`.
+Разработка идёт в ветке `dev`, в `main` изменения попадают через пул-реквест `dev` → `main`. GitHub Actions запускает для него тесты. Сразу после Merge workflow `deploy` заходит на сервер по SSH и запускает `auto-deploy.sh`: он обновляет клон и вызывает `deploy.sh`.
 
 Вливайте пул-реквест кнопкой **Create a merge commit** (не squash), чтобы ветки не расходились, и не удаляйте `dev`.
 
-Включение на сервере (клон в `/root/awg-dash`, иначе поправьте путь в `awg-dash-deploy.service`):
+Настройка. Ключ создаётся только для выкладки:
 ```bash
-cd /root/awg-dash
-sudo install -m 644 -t /etc/systemd/system systemd/awg-dash-deploy.service systemd/awg-dash-deploy.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now awg-dash-deploy.timer
+ssh-keygen -t ed25519 -N '' -C awg-dash-deploy -f ~/.ssh/awg-dash-deploy
 ```
 
-Журнал выкладок:
-```bash
-journalctl -u awg-dash-deploy
+На сервере добавьте публичный ключ в `/root/.ssh/authorized_keys` одной строкой. С таким ограничением он умеет только выкладывать `main`, а не открывать терминал:
+```
+restrict,command="/root/awg-dash/auto-deploy.sh" ssh-ed25519 AAAA... awg-dash-deploy
 ```
 
-Каждый коммит выкладывается один раз. Если он не заработал, остаётся прежняя версия до следующего коммита; повторить вручную можно через `sudo ./deploy.sh`. После `--rollback` автовыкладка тоже ждёт нового коммита. Приостановить её: `sudo systemctl disable --now awg-dash-deploy.timer`.
+В GitHub (**Settings → Secrets and variables → Actions**) добавьте секреты:
+
+| Секрет | Значение |
+|---|---|
+| `SSH_PRIVATE_KEY` | приватный ключ `~/.ssh/awg-dash-deploy` |
+| `SSH_HOST` | `root@адрес-сервера` |
+| `SSH_KNOWN_HOSTS` | строки сервера из `~/.ssh/known_hosts` |
+
+Журнал выкладок и ошибки видны на GitHub во вкладке **Actions**. Если новая версия не заработала, остаётся прежняя, а выкладка помечается красным. Повторить её: **Re-run jobs**.
 
 ## Тесты
 
