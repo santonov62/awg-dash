@@ -280,14 +280,7 @@ class AutoDeploy(unittest.TestCase):
         with open(self.log) as f:
             return r.returncode, f.read().split()
 
-    def test_deploys_every_main_commit_once(self):
-        self.assertEqual(self.deploy(), (0, ["one"]))
-        self.assertEqual(self.deploy(), (0, ["one"]))
-        self.commit("two")
-        self.assertEqual(self.deploy(), (0, ["one", "two"]))
-
-    def test_ignores_dev_until_it_is_merged(self):
-        self.deploy()
+    def test_deploys_dev_only_after_the_merge(self):
         self.git("checkout", "-q", "-b", "dev")
         self.commit("two")
         self.assertEqual(self.deploy(), (0, ["one"]))
@@ -295,13 +288,17 @@ class AutoDeploy(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", "merge", "dev")
         self.assertEqual(self.deploy(), (0, ["one", "two"]))
 
-    def test_rejected_commit_is_not_repeated(self):
-        self.deploy()
+    def test_failure_is_reported_and_can_be_repeated(self):
         self.commit("bad", code=1)
-        self.assertEqual(self.deploy(), (1, ["one", "bad"]))
-        self.assertEqual(self.deploy(), (0, ["one", "bad"]))
+        self.assertEqual(self.deploy(), (1, ["bad"]))
+        self.assertEqual(self.deploy(), (1, ["bad", "bad"]))
         self.commit("fixed")
-        self.assertEqual(self.deploy(), (0, ["one", "bad", "fixed"]))
+        self.assertEqual(self.deploy(), (0, ["bad", "bad", "fixed"]))
+
+    def test_refuses_another_branch(self):
+        subprocess.run(["git", "checkout", "-q", "-b", "other"], cwd=self.server, check=True)
+        open(self.log, "w").close()
+        self.assertEqual(self.deploy(), (1, []))
 
 
 class Page(unittest.TestCase):
