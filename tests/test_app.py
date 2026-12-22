@@ -167,6 +167,20 @@ class Http(AppTest):
         e.exception.close()
 
 
+class Deploy(unittest.TestCase):
+    def test_rollback_without_backups_explains_the_failure(self):
+        for make_dir in (False, True):
+            with tempfile.TemporaryDirectory() as d:
+                open(os.path.join(d, "app.py"), "w").close()
+                if make_dir:
+                    os.mkdir(os.path.join(d, "backups"))
+                r = subprocess.run(["bash", os.path.join(ROOT, "deploy.sh"), "--rollback"],
+                                   env={**os.environ, "AWG_DASH_DIR": d},
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("нет копий", r.stderr)
+
+
 class Page(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_page_script(self):

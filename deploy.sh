@@ -16,7 +16,10 @@ FILES=(app.py index.html)
 BACKUPS=$DIR/backups
 
 die(){ echo "Ошибка: $*" >&2; exit 1; }
-list_backups(){ find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name '20[0-9]*-[0-9]*' 2>/dev/null | sort; }
+list_backups(){
+  [ -d "$BACKUPS" ] || return 0
+  find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name '20[0-9]*-[0-9]*' | sort
+}
 
 # Healthy: serves the installed page, collects VPN data, reads the database.
 healthy(){

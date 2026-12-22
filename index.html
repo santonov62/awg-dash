@@ -240,15 +240,20 @@ function renderDaily(id, data){
     '<span class="down">↓ ' + trafficBytes(data.down) + '</span>' +
     '<span class="up">↑ ' + trafficBytes(data.up) + '</span></div>';
 }
+function cardClass(peer){
+  return "daily-card" + (peer.state === "offline" ? " off" : "");
+}
+function cardMeta(peer){
+  return (peer.ip || "—") + (peer.endpoint ? " · " + peer.endpoint : "");
+}
 function dailyCard(peer){
   const el = document.createElement("div");
-  el.className = "daily-card" + (peer.state === "offline" ? " off" : "");
+  el.className = cardClass(peer);
   el.dataset.key = peer.id;
   el.style.cursor = "pointer";
   el.innerHTML =
-    '<div class="daily-name">' + esc(peer.name) + '</div>' +
-    '<div class="daily-meta">' + esc(peer.ip || "—") +
-    (peer.endpoint ? " · " + esc(peer.endpoint) : "") + '</div>' +
+    '<div class="daily-name" id="dn-' + esc(peer.id) + '">' + esc(peer.name) + '</div>' +
+    '<div class="daily-meta" id="dm-' + esc(peer.id) + '">' + esc(cardMeta(peer)) + '</div>' +
     '<div class="daily-rates" id="dr-' + esc(peer.id) + '"><span class="dim">загрузка...</span></div>';
   el.onclick = loadDaily;
   return el;
@@ -315,6 +320,13 @@ function render(st){
     dailyBar.dataset.rendered = peers.map(p => p.id).join(",");
     loadDaily();
   }
+  const byId = new Map(peers.map(p => [p.id, p]));
+  Array.from(dailyBar.children).forEach(card => {
+    const p = byId.get(card.dataset.key);
+    card.className = cardClass(p);
+    $("dn-" + p.id).textContent = p.name;
+    $("dm-" + p.id).textContent = cardMeta(p);
+  });
 
   rows.innerHTML = peers.map((p, i) => {
     const off = p.state === "offline" ? " off" : "";
@@ -346,6 +358,16 @@ function connect(){
   if (events || document.hidden) return;
   events = new EventSource("/events");
   events.onmessage = e => { try { render(JSON.parse(e.data)); } catch(_){} };
+  events.onerror = () => {
+    // the next message hides this again
+    $("err").style.display = "block";
+    $("err").textContent = "нет связи с сервером, данные устарели";
+    // after an HTTP error (502 while restarting) the browser gives up for good
+    if (events && events.readyState === 2) {
+      disconnect();
+      setTimeout(connect, 5000);
+    }
+  };
 }
 function disconnect(){
   if (events) events.close();
@@ -391,11 +413,15 @@ function loadCombinedGraph(){
     .catch(() => {});
 }
 
+let lastGraph = null;  // redrawn when the window size changes
+window.addEventListener("resize", () => { if (lastGraph) drawCombinedGraph(lastGraph); });
+
 function drawCombinedGraph(data){
   const cv = $("combined-graph");
   const legend = $("combined-legend");
   const wrap = $("combined-graph-wrap");
   if (!cv || !data || !data.peers) return;
+  lastGraph = data;
 
   // Toggle visibility
   if (!combinedGraphVisible) {
@@ -410,10 +436,10 @@ function drawCombinedGraph(data){
   const w = cv.clientWidth, h = cv.clientHeight;
   const dpr = window.devicePixelRatio || 1;
   cv.width = w * dpr; cv.height = h * dpr;
-  cv.style.width = w + "px"; cv.style.height = h + "px";
   const c = cv.getContext("2d");
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   c.clearRect(0, 0, w, h);
+  c.font = "11px monospace";
 
   // Find min/max values
   let maxVal = 0, minTime = Infinity, maxTime = -Infinity;
@@ -428,10 +454,19 @@ function drawCombinedGraph(data){
   if (Number.isFinite(data.end)) maxTime = data.end;
   if (maxVal === 0) maxVal = 1;
 
-  // Padding
-  const pad = {top: 20, right: 120, bottom: 40, left: 60};
+  // Y labels - respect unit toggle. The API returns kilobytes per second,
+  // rate() expects bytes per second.
+  const yLabels = [0, 1, 2, 3, 4].map(i => i < 4 ? rate(maxVal * (1 - i / 4) * 1000) : "0");
+
+  // Padding: fit the widest Y label and half of the last X label
+  const timeWidth = c.measureText("00:00").width;
+  const pad = {top: 20, right: Math.ceil(timeWidth / 2) + 2, bottom: 40,
+    left: Math.ceil(Math.max(...yLabels.map(s => c.measureText(s).width))) + 10};
   const gx = pad.left, gy = pad.top;
   const gw = w - pad.left - pad.right, gh = h - pad.top - pad.bottom;
+
+  // As many time marks as fit without touching each other
+  const xSteps = [6, 4, 3, 2].find(n => gw / n >= timeWidth + 8) || 1;
 
   // Grid & axes
   c.strokeStyle = "#222a35"; c.lineWidth = 1;
@@ -439,28 +474,21 @@ function drawCombinedGraph(data){
     const y = gy + i * gh / 4;
     c.beginPath(); c.moveTo(gx, y); c.lineTo(gx + gw, y); c.stroke();
   }
-  for (let i = 0; i <= 6; i++) {
-    const x = gx + i * gw / 6;
+  for (let i = 0; i <= xSteps; i++) {
+    const x = gx + i * gw / xSteps;
     c.beginPath(); c.moveTo(x, gy); c.lineTo(x, gy + gh); c.stroke();
   }
   c.strokeStyle = "#30363d";
   c.beginPath(); c.moveTo(gx, gy); c.lineTo(gx, gy + gh); c.lineTo(gx + gw, gy + gh); c.stroke();
 
-  // Y labels - respect unit toggle
-  c.fillStyle = "#8b949e"; c.font = "11px monospace"; c.textAlign = "right"; c.textBaseline = "middle";
-  for (let i = 0; i <= 4; i++) {
-    const val = maxVal * (1 - i / 4);
-    const y = gy + i * gh / 4;
-    // the API returns kilobytes per second, rate() expects bytes per second
-    const label = val ? rate(val * 1000) : "0";
-    c.fillText(label, gx - 8, y);
-  }
+  c.fillStyle = "#8b949e"; c.textAlign = "right"; c.textBaseline = "middle";
+  yLabels.forEach((label, i) => c.fillText(label, gx - 8, gy + i * gh / 4));
 
   // X labels (hours)
   c.textAlign = "center"; c.textBaseline = "top";
-  for (let i = 0; i <= 6; i++) {
-    const ts = minTime + (maxTime - minTime) * i / 6;
-    const x = gx + i * gw / 6;
+  for (let i = 0; i <= xSteps; i++) {
+    const ts = minTime + (maxTime - minTime) * i / xSteps;
+    const x = gx + i * gw / xSteps;
     const d = new Date(ts);
     c.fillText(d.getHours().toString().padStart(2,"0") + ":" + d.getMinutes().toString().padStart(2,"0"), x, gy + gh + 4);
   }

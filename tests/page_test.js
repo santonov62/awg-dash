@@ -3,9 +3,13 @@ const fs = require("fs"), path = require("path"), vm = require("vm"), assert = r
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
 
-const els = {}, store = {}, calls = [], timers = [], streams = [], labels = [];
+const els = {}, store = {}, calls = [], timers = [], retries = [], streams = [], labels = [];
+let onResize, texts = [];
 let onVisibility, fail = false;
-const canvas = new Proxy({fillText: s => labels.push(s)}, {
+const canvas = new Proxy({
+  fillText: (s, x) => { labels.push(s); texts.push({s, x, align: canvas.textAlign}); },
+  measureText: s => ({width: s.length * 7}),
+}, {
   get: (t, k) => k in t ? t[k] : () => {},
   set: (t, k, v) => (t[k] = v, true),
 });
@@ -23,7 +27,7 @@ function el(){
     set(v){
       inner = v;
       if (v === "") e.children = [];
-      for (const m of v.matchAll(/id="(dr-[^"]+)"/g)) els[m[1]] = el();
+      for (const m of v.matchAll(/id="(d[rnm]-[^"]+)"/g)) els[m[1]] = el();
     },
   });
   return e;
@@ -46,6 +50,8 @@ const page = {
   },
   EventSource: function(){ streams.push(this); this.close = () => { this.closed = true; }; },
   setInterval: f => timers.push(f),
+  setTimeout: f => retries.push(f),
+  addEventListener: (name, f) => { if (name === "resize") onResize = f; },
 };
 page.window = page;
 const settle = () => new Promise(r => setTimeout(r, 10));
@@ -71,6 +77,31 @@ const settle = () => new Promise(r => setTimeout(r, 10));
   }
   assert(!els["combined-legend"].innerHTML.includes("<img"));
 
+  // graph labels stay inside the canvas and apart, also after the width changes
+  for (const width of [900, 339, 700]) {
+    els["combined-graph"].clientWidth = width;
+    texts = [];
+    onResize();
+    const box = t => t.align === "right" ? [t.x - t.s.length * 7, t.x]
+                                         : [t.x - t.s.length * 3.5, t.x + t.s.length * 3.5];
+    texts.forEach(t => assert(box(t)[0] >= 0 && box(t)[1] <= width, `${t.s} at ${width}`));
+    const times = texts.filter(t => t.align === "center").map(box);
+    assert(times.length >= 2);
+    times.slice(1).forEach((b, i) => assert(b[0] > times[i][1], `time labels overlap at ${width}`));
+  }
+  assert.equal(els["combined-graph"].style.width, undefined);  // CSS keeps it at 100%
+
+  // a card follows its client even when the order of clients stays the same
+  const card = id => els["daily-bar"].children.find(c => c.dataset.key === id);
+  const state = change => ({...replies["/api/state"],
+    peers: replies["/api/state"].peers.map(p => p.id === "b" ? {...p, ...change} : p)});
+  page.render(state({state: "offline"}));
+  assert.equal(card("b").className, "daily-card off");
+  page.render(state({state: "online", endpoint: "1.2.3.x", name: "renamed"}));
+  assert.equal(card("b").className, "daily-card");
+  assert.equal(els["dm-b"].textContent, "10.0.0.1 · 1.2.3.x");
+  assert.equal(els["dn-b"].textContent, "renamed");
+
   // a hidden tab requests nothing and catches up when shown
   await settle();
   page.document.hidden = true;
@@ -85,6 +116,25 @@ const settle = () => new Promise(r => setTimeout(r, 10));
   await settle();
   assert.equal(streams.length, 2);
   assert(calls.length > before);
+
+  // lost stream: the browser retries by itself, the page only warns
+  const send = () => streams.at(-1).onmessage({data: JSON.stringify(replies["/api/state"])});
+  streams[1].readyState = 0;
+  streams[1].onerror();
+  assert.equal(els.err.style.display, "block");
+  assert.equal(retries.length, 0);
+  send();
+  assert.equal(els.err.style.display, "none");
+
+  // refused stream: the browser gives up, the page opens a new one
+  streams[1].readyState = 2;
+  streams[1].onerror();
+  assert.equal(els.err.style.display, "block");
+  assert.equal(retries.length, 1);
+  retries[0]();
+  assert.equal(streams.length, 3);
+  send();
+  assert.equal(els.err.style.display, "none");
 
   // server error, then recovery
   fail = true; page.loadDaily(); await settle();
