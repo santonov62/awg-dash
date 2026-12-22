@@ -5,6 +5,7 @@ Reads peer state with `docker exec <container> awg show <iface> dump` and
 serves it over HTTP. It never writes to the interface, the container or
 awg0.conf -- there is no code path that modifies VPN state.
 """
+import ipaddress
 import json
 import os
 import sqlite3
@@ -87,8 +88,12 @@ def store_minute_bucket(now, peers):
                     valid=1
             """, (k, bucket, int(p.get("up_bps", 0)), int(p.get("down_bps", 0)),
                   p["rx"], p["tx"], p["state"]))
-            # store name
-            if p.get("name"):
+            # Store the name. A generated "peer-xxx" placeholder never replaces
+            # a real name saved earlier.
+            if p.get("placeholder"):
+                con.execute("INSERT OR IGNORE INTO peer_names (peer_key, name) VALUES (?, ?)",
+                            (k, p["name"]))
+            elif p.get("name"):
                 con.execute("""
                     INSERT INTO peer_names (peer_key, name) VALUES (?, ?)
                     ON CONFLICT(peer_key) DO UPDATE SET name=excluded.name
@@ -331,14 +336,14 @@ def run(*args):
 
 
 def load_names():
-    """clientId -> clientName from Amnezia's clientsTable."""
+    """clientId -> clientName from Amnezia's clientsTable, None if unreadable."""
     r = run("docker", "exec", CONTAINER, "cat", "/opt/amnezia/awg/clientsTable")
     if r.returncode != 0:
-        return {}
+        return None
     try:
         rows = json.loads(r.stdout)
     except ValueError:
-        return {}
+        return None
     out = {}
     for row in rows:
         cid = row.get("clientId")
@@ -352,16 +357,21 @@ def mask_endpoint(ep):
     """Hide the host part of a client's public address.
 
     The full endpoint is a real public IP of a person; only the first three
-    octets are kept, which is enough to tell clients apart.
+    octets (IPv4) or groups (IPv6) are kept, which is enough to tell clients
+    apart.
     """
     if not ep or FULL_ENDPOINT:
         return ep
-    host = ep.rsplit(":", 1)[0]
-    parts = host.split(".")
-    if len(parts) == 4:
-        parts[-1] = "x"
-        return ".".join(parts)
-    return host
+    host = ep.rsplit(":", 1)[0].strip("[]").split("%")[0]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "x"
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        return ".".join(str(ip).split(".")[:3]) + ".x"
+    return ":".join(g.lstrip("0") or "0" for g in ip.exploded.split(":")[:3]) + ":x"
 
 
 def read_peers():
@@ -467,6 +477,7 @@ def sample():
         raw_peers.append({
             "key": p["key"],
             "name": name,
+            "placeholder": not _names.get(p["key"]),
             "rx": p["rx"],
             "tx": p["tx"],
             "up_bps": op["up_bps"],
@@ -485,7 +496,6 @@ def sample():
 
 def poll_forever():
     global _names
-    init_db()
     # load names from DB as fallback
     try:
         _names = get_all_names()
@@ -498,7 +508,9 @@ def poll_forever():
     while True:
         if n % NAMES_EVERY == 0:
             try:
-                _names = load_names()
+                names = load_names()
+                if names is not None:   # keep the known names on failure
+                    _names = names
             except Exception:
                 pass
         try:
@@ -619,7 +631,7 @@ def main():
         _page = f.read().encode()
 
     if "--once" in sys.argv:
-        _names = load_names()
+        _names = load_names() or {}
         sample()
         time.sleep(1.0)
         sample()
@@ -627,6 +639,8 @@ def main():
             print(json.dumps(_state, ensure_ascii=False, indent=2))
         return
 
+    # Fail here, in the main thread: the process exits and systemd restarts it.
+    init_db()
     threading.Thread(target=poll_forever, daemon=True).start()
     srv = ThreadingHTTPServer((BIND, PORT), Handler)
     srv.daemon_threads = True

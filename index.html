@@ -132,8 +132,8 @@ table{width:100%;border-collapse:collapse}
   </div>
 
   <!-- Daily summary bar -->
-  <div class="kicker" style="margin:16px 0 6px">За 24 часа</div>
-  <div class="daily-bar" id="daily-bar" aria-label="Статистика за 24ч"></div>
+  <div class="kicker" style="margin:16px 0 6px">Трафик с 6:00 МСК</div>
+  <div class="daily-bar" id="daily-bar" aria-label="Трафик с 6:00 МСК"></div>
 
   <table>
     <thead>
@@ -265,18 +265,6 @@ function loadDaily(peer){
       dailyData.set(peer.id, data);
       renderDaily(peer.id, data);
       resortDailyBar();
-      return;
-      if (!data.length) { container.innerHTML = '<span class="dim">нет данных</span>'; return; }
-      const avgDown = data.reduce((a, d) => a + (d.down_bps || 0), 0) / data.length;
-      const avgUp = data.reduce((a, d) => a + (d.up_bps || 0), 0) / data.length;
-      const peakDown = Math.max(...data.map(d => d.down_bps || 0));
-      const peakUp = Math.max(...data.map(d => d.up_bps || 0));
-      const last = data[data.length - 1];
-      container.innerHTML =
-        '<div class="daily-rate"><span class="daily-rate-color" style="background:#58a6ff"></span>' +
-          'ср. ↓ ' + rate(avgDown) + ' (пик ' + rate(peakDown) + ')</div>' +
-        '<div class="daily-rate"><span class="daily-rate-color" style="background:#3fb950"></span>' +
-          'ср. ↑ ' + rate(avgUp) + ' (пик ' + rate(peakUp) + ')</div>';
     })
     .catch(() => { container.innerHTML = '<span style="color:#f85149">ошибка</span>'; });
 }
@@ -408,7 +396,6 @@ function drawCombinedGraph(data){
   const peers = Object.values(data.peers).filter(p => p.data && p.data.length);
   if (!peers.length) { legend.textContent = "Нет данных"; return; }
 
-  const bits = useBits();
   const w = cv.clientWidth, h = cv.clientHeight;
   const dpr = window.devicePixelRatio || 1;
   cv.width = w * dpr; cv.height = h * dpr;
@@ -453,9 +440,8 @@ function drawCombinedGraph(data){
   for (let i = 0; i <= 4; i++) {
     const val = maxVal * (1 - i / 4);
     const y = gy + i * gh / 4;
-    const label = bits 
-      ? (val >= 1000 ? (val/1000).toFixed(1) + " Мбит/с" : val.toFixed(0) + " Кбит/с")
-      : (val >= 125 ? (val/125).toFixed(1) + " МБ/с" : (val/125).toFixed(1) + " КБ/с");
+    // the API returns kilobytes per second, rate() expects bytes per second
+    const label = val ? rate(val * 1000) : "0";
     c.fillText(label, gx - 8, y);
   }
 
@@ -498,7 +484,7 @@ function drawCombinedGraph(data){
   legend.innerHTML = peers.map(p =>
     '<span style="display:inline-flex;align-items:center;gap:6px;margin-right:16px">' +
       '<span style="width:12px;height:12px;border-radius:2px;background:' + p.color + '"></span>' +
-      '<span style="font-size:12px;color:#e6edf3">' + p.name + '</span>' +
+      '<span style="font-size:12px;color:#e6edf3">' + esc(p.name) + '</span>' +
     '</span>'
   ).join("");
 }
