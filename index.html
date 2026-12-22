@@ -132,8 +132,19 @@ table{width:100%;border-collapse:collapse}
   </div>
 
   <!-- Daily summary bar -->
-  <div class="kicker" style="margin:16px 0 6px">Трафик с 6:00 МСК</div>
-  <div class="daily-bar" id="daily-bar" aria-label="Трафик с 6:00 МСК"></div>
+  <div class="kicker" style="margin:16px 0 6px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <span title="Сутки начинаются в 6:00 МСК">Трафик клиентов <span id="traffic-since"></span></span>
+    <label style="font-size:12px;color:#8b949e;display:flex;align-items:center;gap:4px">
+      Период:
+      <select id="traffic-period" style="font-size:12px;padding:2px 6px;background:#161b22;border:1px solid #30363d;border-radius:4px;color:#e6edf3">
+        <option value="today" selected>Сегодня с 6:00 МСК</option>
+        <option value="yesterday">Вчера</option>
+        <option value="week">7 дней</option>
+        <option value="month">Этот месяц</option>
+      </select>
+    </label>
+  </div>
+  <div class="daily-bar" id="daily-bar" aria-label="Трафик клиентов"></div>
 
   <table>
     <thead>
@@ -174,16 +185,6 @@ function rate(bps){
   while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
   return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
 }
-function bytes(b){
-  if (!b) return "0";
-  const bits = useBits();
-  let v = bits ? b * 8 : b;
-  let i = 0;
-  const u = bits ? ["бит","Кбит","Мбит","Гбит","Тбит"] : ["Б","КБ","МБ","ГБ","ТБ"];
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
-}
-
 // Always display traffic in bytes (KB/MB/GB), ignoring unit toggle
 function trafficBytes(b){
   if (!b) return "0";
@@ -232,7 +233,10 @@ const dailyData = new Map();  // peer id -> {down, up} in bytes
 function renderDaily(id, data){
   const container = $("dr-" + id);
   if (!container) return;
-  if (!data) { container.textContent = "Сбор данных: первая точка через минуту"; return; }
+  if (!data) {
+    container.textContent = trafficPeriod === "today" ? "Сбор данных: первая точка через минуту" : "Нет данных";
+    return;
+  }
 
   container.style.flexDirection = 'column';
   container.style.gap = '6px';
@@ -259,21 +263,40 @@ function dailyCard(peer){
   return el;
 }
 
+let trafficPeriod = "today";
+function initTrafficPeriod(){
+  const sel = $("traffic-period");
+  const saved = localStorage.getItem("traffic_period");
+  if (["today", "yesterday", "week", "month"].includes(saved)) trafficPeriod = saved;
+  sel.value = trafficPeriod;
+  sel.onchange = () => {
+    trafficPeriod = sel.value;
+    localStorage.setItem("traffic_period", trafficPeriod);
+    loadDaily();
+  };
+}
+
 /* one request returns the totals of all clients */
 function loadDaily(){
   if (document.hidden) return;
   const ids = () => Array.from($("daily-bar").children, c => c.dataset.key);
-  fetch("/api/daily")
+  const period = trafficPeriod;
+  fetch("/api/traffic?period=" + period)
     .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(totals => {
+    .then(({since, peers}) => {
+      if (period !== trafficPeriod) return;  // another period was chosen meanwhile
+      $("traffic-since").textContent = since ? "· данные с " + since : "";
       dailyData.clear();
-      Object.entries(totals).forEach(([id, t]) => dailyData.set(id, t));
+      Object.entries(peers).forEach(([id, t]) => dailyData.set(id, t));
       ids().forEach(id => renderDaily(id, dailyData.get(id)));
       resortDailyBar();
     })
-    .catch(() => ids().forEach(id => {
-      $("dr-" + id).innerHTML = '<span style="color:#f85149">ошибка</span>';
-    }));
+    .catch(() => {
+      if (period !== trafficPeriod) return;
+      ids().forEach(id => {
+        $("dr-" + id).innerHTML = '<span style="color:#f85149">ошибка</span>';
+      });
+    });
 }
 
 function dailyTraffic(id){
@@ -584,6 +607,7 @@ setUseBits = function(v){
 
 initGraphToggle();
 initUnitToggle();
+initTrafficPeriod();
 fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
 loadCombinedGraph();
 setInterval(loadCombinedGraph, 600000); // refresh every 10 min

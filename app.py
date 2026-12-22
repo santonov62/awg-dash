@@ -14,7 +14,9 @@ import sys
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 CONTAINER = os.environ.get("AWG_CONTAINER", "amnezia-awg2")
 IFACE = os.environ.get("AWG_IFACE", "awg0")
@@ -27,8 +29,11 @@ ONLINE_WINDOW = 180       # handshake fresher than this counts as connected
 NAMES_EVERY = 15          # refresh clientsTable every N samples
 FULL_ENDPOINT = os.environ.get("AWG_DASH_FULL_ENDPOINT") == "1"
 DB_PATH = os.environ.get("AWG_DASH_DB", "/opt/awg-dash/history.db")
-HISTORY_RETENTION_DAYS = 2
-CYCLE_HOUR = 6            # daily traffic cards start at this hour, Moscow time
+HISTORY_RETENTION_DAYS = 2    # minute samples
+DAILY_RETENTION_DAYS = 400    # daily traffic of every client
+CYCLE_HOUR = 6            # a traffic day starts at this hour, Moscow time
+MSK = timezone(timedelta(hours=3))
+DAY = 86400
 SPEED_AVG_WINDOW = 5      # number of samples to average (5 * 2s = 10 seconds)
 
 _lock = threading.Lock()
@@ -66,9 +71,28 @@ def init_db():
                 name TEXT NOT NULL
             )
         """)
-        # cleanup old data
-        cutoff = int(time.time()) - HISTORY_RETENTION_DAYS * 86400
-        con.execute("DELETE FROM peer_history WHERE bucket_ts < ?", (cutoff,))
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS daily_traffic (
+                peer_key TEXT NOT NULL,
+                day INTEGER NOT NULL,        -- epoch second when the day began
+                down BIGINT NOT NULL,
+                up BIGINT NOT NULL,
+                PRIMARY KEY (peer_key, day)
+            )
+        """)
+        # the minute samples still cover yesterday and today
+        today = cycle_start(time.time(), CYCLE_HOUR)
+        save_daily_traffic(con, today - DAY)
+        save_daily_traffic(con, today)
+        cleanup(con)
+
+
+def cleanup(con):
+    now = int(time.time())
+    con.execute("DELETE FROM peer_history WHERE bucket_ts < ?",
+                (now - HISTORY_RETENTION_DAYS * DAY,))
+    con.execute("DELETE FROM daily_traffic WHERE day < ?",
+                (now - DAILY_RETENTION_DAYS * DAY,))
 
 
 def store_minute_bucket(now, peers):
@@ -99,6 +123,7 @@ def store_minute_bucket(now, peers):
                     INSERT INTO peer_names (peer_key, name) VALUES (?, ?)
                     ON CONFLICT(peer_key) DO UPDATE SET name=excluded.name
                 """, (k, p["name"]))
+        save_daily_traffic(con, cycle_start(bucket, CYCLE_HOUR))
 
 
 def cycle_start(now, cycle_hour):
@@ -107,138 +132,64 @@ def cycle_start(now, cycle_hour):
     return int((now - shift) // 86400) * 86400 + shift
 
 
-def get_daily_totals():
-    """Bytes transferred by every peer since the start of the daily cycle.
+def save_daily_traffic(con, day):
+    """Store the bytes every peer transferred during the day beginning at `day`.
 
-    Sums counter differences between minutes. A counter lower than the previous
-    one was reset by a restart, so its whole value is new traffic.
+    Sums counter differences between minutes; the first minute is compared with
+    the last one of the previous day. A counter lower than the previous one was
+    reset by a restart, so its whole value is new traffic. Totals only grow, so
+    counting a day again after its minutes were cleaned up loses nothing.
     """
-    start = cycle_start(time.time(), CYCLE_HOUR)
-    with sqlite3.connect(DB_PATH) as con:
-        rows = con.execute("""
-            SELECT peer_key,
-                   SUM(CASE WHEN prev_down IS NULL THEN 0
-                            WHEN down_total >= prev_down THEN down_total - prev_down
-                            ELSE down_total END),
-                   SUM(CASE WHEN prev_up IS NULL THEN 0
-                            WHEN up_total >= prev_up THEN up_total - prev_up
-                            ELSE up_total END)
-            FROM (SELECT peer_key, down_total, up_total,
-                         LAG(down_total) OVER w AS prev_down,
-                         LAG(up_total) OVER w AS prev_up
-                  FROM peer_history
-                  WHERE bucket_ts >= ? AND bucket_ts < ? AND valid=1
-                  WINDOW w AS (PARTITION BY peer_key ORDER BY bucket_ts))
-            GROUP BY peer_key
-        """, (start, start + 86400)).fetchall()
-    return {k[-10:]: {"down": down, "up": up} for k, down, up in rows}
+    con.execute("""
+        INSERT INTO daily_traffic (peer_key, day, down, up)
+        SELECT peer_key, ?,
+               SUM(CASE WHEN prev_down IS NULL THEN 0
+                        WHEN down_total >= prev_down THEN down_total - prev_down
+                        ELSE down_total END),
+               SUM(CASE WHEN prev_up IS NULL THEN 0
+                        WHEN up_total >= prev_up THEN up_total - prev_up
+                        ELSE up_total END)
+        FROM (SELECT peer_key, bucket_ts, down_total, up_total,
+                     LAG(down_total) OVER w AS prev_down,
+                     LAG(up_total) OVER w AS prev_up
+              FROM peer_history
+              WHERE bucket_ts >= ? AND bucket_ts < ? AND valid=1
+              WINDOW w AS (PARTITION BY peer_key ORDER BY bucket_ts))
+        WHERE bucket_ts >= ?
+        GROUP BY peer_key
+        ON CONFLICT(peer_key, day) DO UPDATE SET
+            down=MAX(down, excluded.down), up=MAX(up, excluded.up)
+    """, (day, day - DAY, day + DAY, day))
 
 
-def get_history(peer_key, hours=24, cycle_hour=None):
+def get_traffic(period):
+    """Bytes of every peer for today, yesterday, week (7 days) or month (calendar).
+
+    `since` is the first recorded day (DD.MM) if the period began before it.
     """
-    peer_key can be short ID (last 10 chars) or full key.
-    If cycle_hour is set (0-23), use fixed daily cycle at that hour in Moscow time (UTC+3).
-    Otherwise use sliding window of 'hours'.
-    """
-    now = time.time()
-    
-    if cycle_hour is not None:
-        day_start = cycle_start(now, cycle_hour)
-        day_end = day_start + 86400
-        
-        start_ts = day_start
-        end_ts = day_end
-        cycle_info = {"day_start": day_start, "day_end": day_end}
+    today = cycle_start(time.time(), CYCLE_HOUR)
+    end = today + DAY
+    if period == "today":
+        start = today
+    elif period == "yesterday":
+        start, end = today - DAY, today
+    elif period == "week":
+        start = today - 6 * DAY
+    elif period == "month":
+        start = today - (datetime.fromtimestamp(today, MSK).day - 1) * DAY
     else:
-        # Sliding window
-        start_ts = int(now) - hours * 3600
-        end_ts = int(now)
-        cycle_info = None
-    
+        raise ValueError("period must be today, yesterday, week or month")
     with sqlite3.connect(DB_PATH) as con:
-        con.row_factory = sqlite3.Row
-        # try exact match first, then suffix match
         rows = con.execute("""
-            SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
-            FROM peer_history
-            WHERE peer_key = ? AND bucket_ts >= ? AND bucket_ts < ? AND valid=1
-            ORDER BY bucket_ts
-        """, (peer_key, start_ts, end_ts)).fetchall()
-        if not rows and len(peer_key) <= 20:
-            rows = con.execute("""
-                SELECT bucket_ts, up_bps, down_bps, up_total, down_total, state
-                FROM peer_history
-                WHERE substr(peer_key, -10) = ? AND bucket_ts >= ? AND bucket_ts < ? AND valid=1
-                ORDER BY bucket_ts
-            """, (peer_key, start_ts, end_ts)).fetchall()
-        result = [dict(r) for r in rows]
-        
-        # Counter differences measure transferred bytes, independently of speed units.
-        full_key = peer_key
-        if len(peer_key) <= 20:
-            match = con.execute(
-                "SELECT peer_key FROM peer_history WHERE substr(peer_key, -10) = ? LIMIT 1",
-                (peer_key,)).fetchone()
-            if match:
-                full_key = match[0]
-        
-        # For cycle mode, get the totals at day boundaries
-        if cycle_info:
-            # Get totals at day_start (first record >= day_start)
-            first = con.execute("""
-                SELECT down_total, up_total FROM peer_history 
-                WHERE peer_key = ? AND valid=1 AND bucket_ts >= ? 
-                ORDER BY bucket_ts ASC LIMIT 1
-            """, (full_key, cycle_info["day_start"])).fetchone()
-            
-            # Get totals at day_end (last record < day_end)
-            last = con.execute("""
-                SELECT down_total, up_total FROM peer_history 
-                WHERE peer_key = ? AND valid=1 AND bucket_ts < ? 
-                ORDER BY bucket_ts DESC LIMIT 1
-            """, (full_key, cycle_info["day_end"])).fetchone()
-            
-            start_down = first[0] if first else None
-            start_up = first[1] if first else None
-            end_down = last[0] if last else None
-            end_up = last[1] if last else None
-        else:
-            # Sliding window: get previous record before cutoff
-            previous = con.execute(
-                "SELECT down_total, up_total FROM peer_history WHERE peer_key = ? AND valid=1 "
-                "AND bucket_ts < ? ORDER BY bucket_ts DESC LIMIT 1",
-                (full_key, start_ts)).fetchone()
-            start_down = previous[0] if previous else None
-            start_up = previous[1] if previous else None
-            end_down = None
-            end_up = None
-        
-        result = [dict(r) for r in rows]
-        
-        # Calculate deltas
-        last_down = start_down
-        last_up = start_up
-        for row in result:
-            total = row["down_total"]
-            if last_down is None:
-                row["download_bytes"] = 0
-            else:
-                row["download_bytes"] = total - last_down if total >= last_down else total
-            last_down = total
-            
-            upload = row["up_total"]
-            if last_up is None:
-                row["upload_bytes"] = 0
-            else:
-                row["upload_bytes"] = upload - last_up if upload >= last_up else upload
-            last_up = upload
-        
-        if cycle_info:
-            # Add cycle info to first row for frontend
-            if result:
-                result[0]["_cycle"] = cycle_info
-        
-        return result
+            SELECT peer_key, SUM(down), SUM(up) FROM daily_traffic
+            WHERE day >= ? AND day < ? GROUP BY peer_key
+        """, (start, end)).fetchall()
+        first = con.execute("SELECT MIN(day) FROM daily_traffic").fetchone()[0]
+    since = None
+    if first is not None and first > start:
+        since = datetime.fromtimestamp(first, MSK).strftime("%d.%m")
+    return {"since": since,
+            "peers": {k[-10:]: {"down": down, "up": up} for k, down, up in rows}}
 
 
 def get_combined_history(hours=24, interval=300):
@@ -453,7 +404,9 @@ def sample():
         if age is None or age > ONLINE_WINDOW:
             st = "offline"
             avg_up = avg_down = 0.0
-            _session.pop(k, None)
+            # the next session starts with a clean graph and average speed
+            for d in (_session, _hist, _speed_hist):
+                d.pop(k, None)
         else:
             # Track instantaneous speed for sparkline history
             h = _hist.setdefault(k, deque(maxlen=HISTORY))
@@ -564,9 +517,8 @@ def poll_forever():
                 r["count"] += 1
             # periodic DB cleanup (once per hour)
             if int(now) - last_cleanup > 3600:
-                cutoff = int(now) - HISTORY_RETENTION_DAYS * 86400
                 with sqlite3.connect(DB_PATH) as con:
-                    con.execute("DELETE FROM peer_history WHERE bucket_ts < ?", (cutoff,))
+                    cleanup(con)
                 last_cleanup = int(now)
         except Exception as e:
             with _lock:
@@ -574,6 +526,13 @@ def poll_forever():
                                "error": str(e)})
         n += 1
         time.sleep(SAMPLE)
+
+
+def int_param(qs, name, default, low, high):
+    value = int(qs.get(name, [default])[0])
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be from {low} to {high}")
+    return value
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -587,8 +546,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_json(self, make):
+        """Send the result of make(); a ValueError means a bad request."""
+        try:
+            code, body, ctype = 200, json.dumps(make(), ensure_ascii=False), "application/json"
+        except ValueError as e:
+            code, body, ctype = 400, str(e), "text/plain"
+        except Exception as e:
+            code, body, ctype = 500, str(e), "text/plain"
+        self._send(code, body.encode(), ctype + "; charset=utf-8")
+
     def do_GET(self):
-        path = self.path.split("?")[0]
+        path, _, query = self.path.partition("?")
+        qs = parse_qs(query)
         if path == "/":
             self._send(200, _page, "text/html; charset=utf-8")
         elif path == "/api/state":
@@ -615,43 +585,14 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        elif path == "/api/daily":
-            try:
-                self._send(200, json.dumps(get_daily_totals()).encode(),
-                           "application/json; charset=utf-8")
-            except Exception as e:
-                self._send(500, str(e).encode(), "text/plain")
+        elif path == "/api/traffic":
+            self._send_json(lambda: get_traffic(qs.get("period", ["today"])[0]))
 
-        elif path.startswith("/api/history/combined"):
+        elif path == "/api/history/combined":
             # /api/history/combined?hours=24&interval=300
-            from urllib.parse import urlparse, parse_qs
-            qs = parse_qs(urlparse(self.path).query)
-            hours = int(qs.get("hours", ["24"])[0])
-            interval = int(qs.get("interval", ["300"])[0])  # seconds, default 5 min
-            try:
-                data = get_combined_history(hours, interval)
-                self._send(200, json.dumps(data, ensure_ascii=False).encode(),
-                           "application/json; charset=utf-8")
-            except Exception as e:
-                self._send(500, str(e).encode(), "text/plain")
-
-        elif path.startswith("/api/history"):
-            # /api/history?peer=<key>&hours=24&cycle_hour=6
-            from urllib.parse import urlparse, parse_qs
-            qs = parse_qs(urlparse(self.path).query)
-            peer_key = qs.get("peer", [""])[0]
-            hours = int(qs.get("hours", ["24"])[0])
-            cycle_hour = qs.get("cycle_hour")
-            cycle_hour = int(cycle_hour[0]) if cycle_hour else None
-            if not peer_key:
-                self._send(400, b"missing peer", "text/plain")
-                return
-            try:
-                data = get_history(peer_key, hours, cycle_hour)
-                self._send(200, json.dumps(data, ensure_ascii=False).encode(),
-                           "application/json; charset=utf-8")
-            except Exception as e:
-                self._send(500, str(e).encode(), "text/plain")
+            self._send_json(lambda: get_combined_history(
+                int_param(qs, "hours", 24, 1, HISTORY_RETENTION_DAYS * 24),
+                int_param(qs, "interval", 300, 60, DAY)))
         else:
             self._send(404, b"not found", "text/plain")
 

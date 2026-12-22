@@ -47,7 +47,16 @@ class AppTest(unittest.TestCase):
             con.execute("INSERT OR IGNORE INTO peer_names VALUES (?, 'phone')", (key,))
 
 
-class DailyTotals(AppTest):
+class Traffic(AppTest):
+    def traffic(self, period="today"):
+        """Count the days around now from the minute samples, then read a period."""
+        app.init_db()
+        return app.get_traffic(period)["peers"]
+
+    def add_day(self, day, down, up=0):
+        with sqlite3.connect(app.DB_PATH) as con:
+            con.execute("INSERT INTO daily_traffic VALUES (?,?,?,?)", (KEY, day, down, up))
+
     def test_cycle_starts_at_six_moscow_time(self):
         self.assertEqual(app.cycle_start(msk(10, 6), 6), msk(10, 6))
         self.assertEqual(app.cycle_start(msk(10, 6) - 1, 6), msk(9, 6))
@@ -57,27 +66,67 @@ class DailyTotals(AppTest):
     def test_sums_differences(self):
         for minute, (down, up) in enumerate([(1000, 10), (1500, 30), (1700, 30)]):
             self.add(msk(10, 7, minute), down, up)
-        self.assertEqual(app.get_daily_totals(), {ID: {"down": 700, "up": 20}})
+        self.assertEqual(self.traffic(), {ID: {"down": 700, "up": 20}})
 
     def test_counter_reset_counts_new_value(self):
         for minute, down in enumerate([1000, 1500, 200, 300]):
             self.add(msk(10, 7, minute), down)
-        self.assertEqual(app.get_daily_totals()[ID]["down"], 500 + 200 + 100)
+        self.assertEqual(self.traffic()[ID]["down"], 500 + 200 + 100)
 
-    def test_ignores_previous_cycle_and_invalid_rows(self):
+    def test_days_share_no_traffic_and_lose_none(self):
+        self.add(msk(10, 5, 58), 40)
         self.add(msk(10, 5, 59), 100)
         self.add(msk(10, 6), 1000)
         self.add(msk(10, 6, 1), 9999, valid=0)
         self.add(msk(10, 6, 2), 1200)
-        self.assertEqual(app.get_daily_totals()[ID]["down"], 200)
+        self.assertEqual(self.traffic()[ID]["down"], 1100)
+        self.assertEqual(self.traffic("yesterday")[ID]["down"], 60)
 
-    def test_matches_minute_history(self):
-        for minute, down in enumerate([5, 80, 20, 20, 400]):
-            self.add(msk(10, 8, minute * 3), down, down // 2)
-        rows = app.get_history(ID, cycle_hour=6)
-        self.assertEqual(app.get_daily_totals()[ID],
-                         {"down": sum(r["download_bytes"] for r in rows),
-                          "up": sum(r["upload_bytes"] for r in rows)})
+    def test_periods(self):
+        for day, down in [(1, 1), (3, 10), (4, 100), (9, 1000), (10, 10000)]:
+            self.add_day(msk(day, 6), down, down * 2)
+        self.add_day(msk(1, 6) - 86400, 100000)      # December
+        for period, down in [("today", 10000), ("yesterday", 1000),
+                             ("week", 11100), ("month", 11111)]:
+            self.assertEqual(app.get_traffic(period)["peers"][ID]["down"], down, period)
+        with self.assertRaises(ValueError):
+            app.get_traffic("year")
+
+    def test_month_changes_at_six_in_the_morning(self):
+        self.now = msk(1, 5) + 31 * 86400            # February 1, 05:00
+        self.add_day(msk(31, 6), 7)
+        self.assertEqual(app.get_traffic("month")["peers"], {ID: {"down": 7, "up": 0}})
+        self.now += 3600
+        self.assertEqual(app.get_traffic("month")["peers"], {})
+
+    def test_since_is_set_only_for_incomplete_periods(self):
+        self.assertIsNone(app.get_traffic("month")["since"])
+        self.add_day(msk(9, 6), 1)
+        self.assertEqual(app.get_traffic("month")["since"], "09.01")
+        self.assertIsNone(app.get_traffic("yesterday")["since"])
+
+    def test_every_stored_minute_updates_its_own_day(self):
+        peer = {"key": KEY, "name": "phone", "rx": 0, "tx": 100, "state": "online"}
+        app.store_minute_bucket(msk(10, 5, 58), [peer])
+        self.now = msk(10, 6)                        # 05:59 is stored after 06:00
+        app.store_minute_bucket(msk(10, 5, 59), [{**peer, "tx": 150}])
+        app.store_minute_bucket(msk(10, 6), [{**peer, "tx": 157}])
+        self.assertEqual(app.get_traffic("yesterday")["peers"][ID]["down"], 50)
+        self.assertEqual(app.get_traffic("today")["peers"][ID]["down"], 7)
+
+    def test_daily_traffic_outlives_minute_samples(self):
+        self.add(msk(10, 7), 0)
+        self.add(msk(10, 7, 1), 500)
+        app.init_db()
+        self.now += 5 * 86400
+        app.init_db()
+        with sqlite3.connect(app.DB_PATH) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM peer_history").fetchone(), (0,))
+        self.assertEqual(app.get_traffic("week")["peers"][ID]["down"], 500)
+        self.now += app.DAILY_RETENTION_DAYS * 86400
+        app.init_db()
+        with sqlite3.connect(app.DB_PATH) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM daily_traffic").fetchone(), (0,))
 
 
 class CombinedGraph(AppTest):
@@ -102,9 +151,9 @@ class CombinedGraph(AppTest):
 
 
 class Collector(AppTest):
-    def dump(self, rx, tx):
+    def dump(self, rx, tx, age=5):
         line = [KEY, "psk", "95.78.199.12:5555", "10.8.1.2/32",
-                str(int(self.now) - 5), str(rx), str(tx), "25"]
+                str(int(self.now) - age), str(rx), str(tx), "25"]
         return SimpleNamespace(returncode=0, stderr="",
                                stdout="iface\tx\n" + "\t".join(line) + "\n")
 
@@ -116,6 +165,14 @@ class Collector(AppTest):
             speeds.append(app._hist[KEY][-1])
             self.now += 2
         self.assertEqual(speeds, [[0, 0], [100, 2000], [0, 0]])
+
+    def test_new_session_forgets_old_speeds(self):
+        for tx, age in [(0, 5), (2_000_000, 5), (2_000_000, 500), (2_000_000, 5)]:
+            with mock.patch.object(app, "run", return_value=self.dump(0, tx, age)):
+                app.sample()
+            self.now += 2
+        peer = app._state["peers"][0]
+        self.assertEqual((peer["down_bps"], peer["hist"]), (0, [[0, 0]]))
 
     def test_placeholder_does_not_replace_saved_name(self):
         with mock.patch.object(app, "run", return_value=self.dump(1, 1)):
@@ -157,14 +214,22 @@ class Http(AppTest):
     def test_routes(self):
         self.add(msk(10, 7), 100)
         self.add(msk(10, 7, 1), 150)
-        with urllib.request.urlopen(self.url + "/api/daily", timeout=5) as r:
-            self.assertEqual(json.load(r), {ID: {"down": 50, "up": 0}})
+        app.init_db()
+        with urllib.request.urlopen(self.url + "/api/traffic?period=today", timeout=5) as r:
+            self.assertEqual(json.load(r)["peers"], {ID: {"down": 50, "up": 0}})
+        with urllib.request.urlopen(self.url + "/api/history/combined?hours=24&interval=600",
+                                    timeout=5) as r:
+            self.assertIn(ID, json.load(r)["peers"])
         with urllib.request.urlopen(self.url + "/api/state", timeout=5) as r:
             self.assertIn("peers", json.load(r))
-        with self.assertRaises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(self.url + "/nope", timeout=5)
-        self.assertEqual(e.exception.code, 404)
-        e.exception.close()
+        for path, code in [("/nope", 404), ("/api/traffic?period=year", 400),
+                           ("/api/history/combined?hours=abc", 400),
+                           ("/api/history/combined?hours=999999999999", 400),
+                           ("/api/history/combined?interval=0", 400)]:
+            with self.assertRaises(urllib.error.HTTPError, msg=path) as e:
+                urllib.request.urlopen(self.url + path, timeout=5)
+            self.assertEqual(e.exception.code, code, path)
+            e.exception.close()
 
 
 class Deploy(unittest.TestCase):

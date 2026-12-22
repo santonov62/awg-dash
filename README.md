@@ -7,10 +7,10 @@
 - 📊 Таблица клиентов: имя, IP, endpoint, текущая скорость ↓/↑, длительность сессии
 - 🟢 Статусы: **active** (трафик > 100 КиБ/с, около 0,8 Мбит/с, зелёная строка), **online** (подключён, нет трафика), **offline**
 - 📈 Спарклайн 5 минут для каждого клиента
-- 📅 Суточная панель: объём скачанного/отданного трафика с 6:00 МСК, сортировка по убыванию
+- 📅 Трафик клиентов за сегодня, вчера, 7 дней или месяц, сортировка по убыванию (сутки начинаются в 6:00 МСК)
 - 🔁 Переключатель единиц: **Мбит/с ↔ МБ/с** (для скоростей; объёмы всегда в байтах)
 - 🔒 Basic Auth + HTTPS через Caddy (или SSH-туннель)
-- 💾 SQLite с автоочисткой старше 2 дней
+- 💾 SQLite с автоочисткой: поминутная история 2 дня, суточный трафик 400 дней
 - ⚡ Только Python stdlib, никаких pip-зависимостей
 
 ## Архитектура
@@ -47,7 +47,7 @@ sudo install -D -m 644 -t /opt/awg-dash app.py index.html
 [Unit]
 Description=AmneziaWG read-only dashboard
 After=docker.service
-Requires=docker.service
+Wants=docker.service
 
 [Service]
 Type=simple
@@ -135,8 +135,9 @@ ssh -N -L 8099:127.0.0.1:8099 user@your-server
 
 ## Структура БД
 
-`history.db` — две таблицы:
+`history.db` — три таблицы:
 - `peer_history(peer_key, bucket_ts, up_bps, down_bps, up_total, down_total, state, valid)` — минутные агрегаты, автоочистка старше 2 дней
+- `daily_traffic(peer_key, day, down, up)` — трафик клиента за сутки в байтах, `day` — начало суток (6:00 МСК), хранится 400 дней
 - `peer_names(peer_key, name)` — кэш имён из clientsTable
 
 ## Безопасность

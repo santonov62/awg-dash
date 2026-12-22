@@ -35,7 +35,8 @@ function el(){
 const peer = id => ({id, name: id, ip: "10.0.0.1", endpoint: null, state: "online", since: 1, age: 1,
   hist: [], down_bps: 0, up_bps: 0, down_total: 1, up_total: 1});
 const replies = {
-  "/api/daily": {a: {down: 1024, up: 0}, b: {down: 5 * 1048576, up: 2048}},
+  "/api/traffic?period=today": {since: null, peers: {a: {down: 1024, up: 0}, b: {down: 5 * 1048576, up: 2048}}},
+  "/api/traffic?period=month": {since: "21.12", peers: {a: {down: 9 * 1048576, up: 0}}},
   "/api/state": {ok: true, iface: "i", container: "c",
     totals: {down: 0, up: 0, online: 3, total: 3}, peers: ["a", "b", "new"].map(peer)},
 };
@@ -62,10 +63,24 @@ const settle = () => new Promise(r => setTimeout(r, 10));
   await settle();
 
   // daily cards: one request, sorted by traffic
-  assert.equal(calls.filter(u => u === "/api/daily").length, 1);
+  assert.equal(calls.filter(u => u.startsWith("/api/traffic")).length, 1);
   assert.deepEqual(els["daily-bar"].children.map(c => c.dataset.key), ["b", "a", "new"]);
   assert.match(els["dr-b"].innerHTML, /5\.0 МБ.*2\.0 КБ/);
   assert.match(els["dr-new"].textContent, /Сбор данных/);
+
+  // another period: new totals and order, remembered; a late answer for the old one is ignored
+  const choose = p => { els["traffic-period"].value = p; els["traffic-period"].onchange(); };
+  page.loadDaily();
+  choose("month");
+  await settle();
+  assert.equal(store.traffic_period, "month");
+  assert.equal(els["daily-bar"].children[0].dataset.key, "a");
+  assert.match(els["dr-a"].innerHTML, /9\.0 МБ/);
+  assert.equal(els["dr-b"].textContent, "Нет данных");
+  assert.match(els["traffic-since"].textContent, /данные с 21\.12/);
+  choose("today");
+  await settle();
+  assert.equal(els["traffic-since"].textContent, "");
 
   // graph: 1000 KB/s is 8 Mbit/s or 1 MB/s, names are escaped
   const graph = {start: 0, end: 864e5, peers: {a: {name: "<img src=x>", color: "#fff", data: [[0, 1000], [6e4, 500]]}}};
