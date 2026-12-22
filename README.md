@@ -29,11 +29,14 @@ Docker (amnezia-awg) → awg show awg0 dump → Python collector (2s) → SQLite
 
 ## Быстрый деплой
 
-### 1. Клонирование
+### 1. Клонирование и установка файлов
+
+Код хранится в отдельном клоне, а в `/opt/awg-dash` лежат только рабочие файлы и база.
 
 ```bash
-git clone https://github.com/santonov62/awg-dash.git /opt/awg-dash
-cd /opt/awg-dash
+git clone https://github.com/santonov62/awg-dash.git ~/awg-dash
+cd ~/awg-dash
+sudo install -D -m 644 -t /opt/awg-dash app.py index.html
 ```
 
 ### 2. Systemd-юнит
@@ -146,10 +149,27 @@ ssh -N -L 8099:127.0.0.1:8099 user@your-server
 ## Обновление
 
 ```bash
-cd /opt/awg-dash
+cd ~/awg-dash
 git pull
-sudo systemctl restart awg-dash
+sudo ./deploy.sh
 ```
+
+`deploy.sh` запускает тесты, сохраняет текущие файлы в `/opt/awg-dash/backups` (последние 5 копий), ставит новые, перезапускает сервис и проверяет, что он отвечает. Если новая версия не заработала, прежняя возвращается автоматически. `history.db` не затрагивается.
+
+Вернуть файлы из последней копии вручную:
+```bash
+sudo ./deploy.sh --rollback
+```
+
+Если раньше вы клонировали репозиторий прямо в `/opt/awg-dash`, сделайте отдельный клон в `~/awg-dash` и обновляйтесь из него.
+
+## Тесты
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Нужен только Python. Если установлен Node.js, проверяется и скрипт страницы.
 
 ## Удаление
 
