@@ -1,0 +1,12 @@
+[Unit]
+Description=Deploy new commits of awg-dash main
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/root/awg-dash/auto-deploy.sh
+Environment=GIT_TERMINAL_PROMPT=0
+# give up on a stalled download instead of hanging
+Environment=GIT_HTTP_LOW_SPEED_LIMIT=1
+Environment=GIT_HTTP_LOW_SPEED_TIME=30

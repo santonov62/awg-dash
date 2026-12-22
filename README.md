@@ -164,6 +164,27 @@ sudo ./deploy.sh --rollback
 
 Если раньше вы клонировали репозиторий прямо в `/opt/awg-dash`, сделайте отдельный клон в `~/awg-dash` и обновляйтесь из него.
 
+## Разработка и автовыкладка
+
+Разработка идёт в ветке `dev`, в `main` изменения попадают через пул-реквест `dev` → `main`. GitHub Actions запускает для него тесты. Сервер раз в минуту проверяет `main` и сам выкладывает новые коммиты через `deploy.sh`.
+
+Вливайте пул-реквест кнопкой **Create a merge commit** (не squash), чтобы ветки не расходились, и не удаляйте `dev`.
+
+Включение на сервере (клон в `/root/awg-dash`, иначе поправьте путь в `awg-dash-deploy.service`):
+```bash
+cd /root/awg-dash
+sudo install -m 644 -t /etc/systemd/system systemd/awg-dash-deploy.service systemd/awg-dash-deploy.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now awg-dash-deploy.timer
+```
+
+Журнал выкладок:
+```bash
+journalctl -u awg-dash-deploy
+```
+
+Каждый коммит выкладывается один раз. Если он не заработал, остаётся прежняя версия до следующего коммита; повторить вручную можно через `sudo ./deploy.sh`. После `--rollback` автовыкладка тоже ждёт нового коммита. Приостановить её: `sudo systemctl disable --now awg-dash-deploy.timer`.
+
 ## Тесты
 
 ```bash

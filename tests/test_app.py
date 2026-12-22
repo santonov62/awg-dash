@@ -246,6 +246,64 @@ class Deploy(unittest.TestCase):
                 self.assertIn("нет копий", r.stderr)
 
 
+class AutoDeploy(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work, self.server = (os.path.join(tmp.name, d) for d in ("work", "server"))
+        self.log = os.path.join(tmp.name, "log")
+        os.mkdir(self.work)
+        shutil.copy(os.path.join(ROOT, "auto-deploy.sh"), self.work)
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "main")
+        self.commit("one")
+        self.git("clone", "-q", "-b", "main", self.work, self.server)
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost",
+                        "-c", "commit.gpgsign=false", *args],
+                       cwd=self.work, check=True, capture_output=True, timeout=30)
+
+    def commit(self, name, code=0):
+        """Commit a deploy.sh that only logs its name."""
+        path = os.path.join(self.work, "deploy.sh")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\necho {name} >> '{self.log}'\nexit {code}\n")
+        os.chmod(path, 0o755)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", name)
+
+    def deploy(self):
+        """Run the script; return its exit code and all deploys so far."""
+        r = subprocess.run([os.path.join(self.server, "auto-deploy.sh")],
+                           capture_output=True, text=True, timeout=30)
+        with open(self.log) as f:
+            return r.returncode, f.read().split()
+
+    def test_deploys_every_main_commit_once(self):
+        self.assertEqual(self.deploy(), (0, ["one"]))
+        self.assertEqual(self.deploy(), (0, ["one"]))
+        self.commit("two")
+        self.assertEqual(self.deploy(), (0, ["one", "two"]))
+
+    def test_ignores_dev_until_it_is_merged(self):
+        self.deploy()
+        self.git("checkout", "-q", "-b", "dev")
+        self.commit("two")
+        self.assertEqual(self.deploy(), (0, ["one"]))
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "dev")
+        self.assertEqual(self.deploy(), (0, ["one", "two"]))
+
+    def test_rejected_commit_is_not_repeated(self):
+        self.deploy()
+        self.commit("bad", code=1)
+        self.assertEqual(self.deploy(), (1, ["one", "bad"]))
+        self.assertEqual(self.deploy(), (0, ["one", "bad"]))
+        self.commit("fixed")
+        self.assertEqual(self.deploy(), (0, ["one", "bad", "fixed"]))
+
+
 class Page(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_page_script(self):
